@@ -101,3 +101,9 @@ claude --settings '{"enabledPlugins":{"ollama@ollama":false}}'
 `ollama@ollama` identifies the `ollama` plugin in the `ollama` marketplace. Append `-p "your prompt"` to either command for a single response. In an interactive session with the mod loaded, `/ollama off` routes the conversation and its subagents to Claude and keeps the Ollama controls available.
 
 If you start Claude Code with `ollama launch claude`, Ollama's launcher controls the model and connection. The mod stays inactive for that session.
+
+## Development
+
+Use Node.js 22.18 or later and a Claude Code CLI with `claude plugin test`. Run `npm ci`, then `npm test` to build the mod and run the plugin and script tests. The script tests start local mock servers. Run `npm run validate` to check both the source and the packaged mod in `dist/ollama` with strict validation.
+
+On a fresh checkout, `npm run typecheck` uses the CLI's built-in TypeScript declarations. Once Claude Code loads the local mod and generates `.claude-plugin/types/`, the command uses `tsc` with those local declarations. Keep the generated files out of Git.

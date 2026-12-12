@@ -19,10 +19,16 @@ function fixture(mode: Preferences['mode'] = 'full', reporting = false) {
   const stored = new Map<string, unknown>([[`preferences:${id}`, { version: 1, value: preferences }]])
   const states = new Map<string, { value: unknown; version: number }>()
   const logs: { text: string; to: string }[] = []
+  const store = {
+    get: async (key: string) => stored.get(key),
+    set: async (key: string, value: unknown) => { stored.set(key, value) },
+    keys: async () => [...stored.keys()],
+    delete: async (key: string) => { stored.delete(key) },
+  }
   const engine = {
     ui: { log: (text: string, options?: { to?: string }) => logs.push({ text, to: options?.to ?? 'transcript' }) },
     session: { id: async () => sessionId, model: async () => sessionModel, messages: async () => [{ role: 'user', content: 'hello' }, { role: 'assistant', content: [{ type: 'text', text: 'previous reply' }] }] },
-    store: { get: async (key: string) => stored.get(key), set: async (key: string, value: unknown) => { stored.set(key, value) }, keys: async () => [...stored.keys()], delete: async (key: string) => { stored.delete(key) } },
+    store,
     env: { get: async () => undefined },
     settings: { read: async () => ({}) },
     state: {
@@ -54,7 +60,7 @@ function fixture(mode: Preferences['mode'] = 'full', reporting = false) {
     const stream = executionStep(engine, { turnId, index, model: nativeModel, messageCount: 1, ...(agentId ? { agentId } : {}) }, downstream as unknown as Parameters<Hook<'turn.step'>>[2])
     for await (const _chunk of stream) { /* drain */ }
   }
-  return { id, engine, preferences, stored, controller, sent, transport, request, step, logs, setSessionId: (value: string) => { sessionId = value }, setSessionModel: (value: string) => { sessionModel = value } }
+  return { id, engine, preferences, store, stored, controller, sent, transport, request, step, logs, setSessionId: (value: string) => { sessionId = value }, setSessionModel: (value: string) => { sessionModel = value } }
 }
 
 test('Ollama totals combine completed main and subagent requests, include cached input, and exclude native fallback', async () => {
@@ -739,8 +745,8 @@ test('malformed or unavailable template storage stops without inventing history'
     const key = `request-template-v1:${JSON.stringify([f.id, 'main'])}`
     f.stored.set(key, { version: 1, system: [], tools: [], messages: [{ role: 'user', content: 'must not load' }] })
     if (broken === 'unavailable') {
-      const get = f.engine.store.get
-      f.engine.store.get = async key => { if (key.startsWith('request-template-v1:')) throw new Error('storage unavailable'); return get(key) }
+      const get = f.store.get
+      f.store.get = async key => { if (key.startsWith('request-template-v1:')) throw new Error('storage unavailable'); return get(key) }
     }
     await f.step(f.id, 'claude-original', async model => {
       const request = f.request(model)

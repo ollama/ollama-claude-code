@@ -16,15 +16,19 @@ function fixture(preferences: Preferences = { ...DEFAULT_PREFERENCES, model: 'lo
   let state = { shape: 'view-v2', value: { models, notice: '' } }
   const values = new Map<string, unknown>([['preferences:model-chat', { version: 1, value: preferences }]])
   const configs: unknown[] = []
+  const store = {
+    get: async (key: string) => values.get(key),
+    set: async (key: string, value: unknown) => { values.set(key, value) },
+  }
   const engine = {
     session: { id: async () => id, model: async () => current },
     env: { get: async () => undefined },
-    store: { get: async (key: string) => values.get(key), set: async (key: string, value: unknown) => { values.set(key, value) } },
+    store,
     state: { get: async () => ({ value: state, version: 0 }), set: async (_: unknown, value: typeof state) => { state = value; return { isSet: true, version: 1 } } },
     settings: { read: async (args?: { source?: string }) => !args?.source || args.source === 'user' ? user : {} },
     config: { list: async () => [{ key: 'ollama.modelCatalog' }], set: async (args: { key: string; value: string }) => { configs.push(args); user = config(JSON.parse(args.value)); return { value: args.value } } },
   } as unknown as EngineInterface
-  return { engine, values, configs, notice: (value?: string) => value === undefined ? state.value.notice : state.value.notice = value, select: (model: string) => { current = model }, move: (next: string) => { id = next }, user: (settings: Settings) => { user = settings } }
+  return { engine, store, values, configs, notice: (value?: string) => value === undefined ? state.value.notice : state.value.notice = value, select: (model: string) => { current = model }, move: (next: string) => { id = next }, user: (settings: Settings) => { user = settings } }
 }
 async function apply(f: ReturnType<typeof fixture>, e: ClassicHookInputs['PostModelSwitch']) {
   f.select(e.to_model)
@@ -151,7 +155,7 @@ test('catalog identity aggregates multiple marketplace install IDs', async () =>
 test('a missing host row is not ignored without equivalent durable identity', async () => {
   const f = fixture()
   f.user({})
-  f.engine.store.set = async () => undefined
+  f.store.set = async () => undefined
   f.engine.config.list = async () => []
   let failure = ''
   try { await refreshModelCatalog(f.engine, [{ ...models[0]!, name: 'not-saved:cloud' }]) }

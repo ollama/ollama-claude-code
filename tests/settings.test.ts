@@ -22,9 +22,9 @@ function storage() {
         values.set(key, JSON.parse(JSON.stringify(value)))
       },
     },
-  } as EngineInterface
+  }
   return {
-    engine, values, writes,
+    engine: engine as EngineInterface, store: engine.store, values, writes,
     fail: (key: string) => { failedKey = key },
     unreadable: (key: string) => { unreadableKey = key },
   }
@@ -330,14 +330,13 @@ test('a partial patch failure preserves successful fields without publishing par
 })
 
 test('patch publication rereads unrelated durable edits instead of overwriting them', async () => {
-  const store = storage()
-  const $ = store.engine
+  const { engine: $, store, values } = storage()
   await loadPreferences($, 'one')
-  const persist = $.store.set
-  $.store.set = async (key, value) => {
+  const persist = store.set
+  store.set = async (key, value) => {
     await persist(key, value)
     if (key === 'preferences:one:mode') {
-      store.values.set('preferences:one:model', { version: 1, value: 'other-process-choice' })
+      values.set('preferences:one:model', { version: 1, value: 'other-process-choice' })
     }
   }
   const expected = { ...DEFAULT_PREFERENCES, mode: 'subagent' as const, subagentEffort: 'high' as const, model: 'other-process-choice' }

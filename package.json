@@ -5,10 +5,10 @@
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "node scripts/build.mjs --check",
     "test": "npm run build && claude plugin test && npm run test:scripts",
     "test:scripts": "node --test scripts/*.test.mjs",
-    "validate": "npm run build && claude plugin validate . --strict"
+    "validate": "node scripts/build.mjs --validate"
   },
   "devDependencies": {
     "typescript": "^7.0.2"
