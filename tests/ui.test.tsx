@@ -25,6 +25,7 @@ function setup(on: On, initialState = initial, entrypoint?: string) {
   values.set(`model-discovery-v1:${encodeURIComponent(state.endpoint)}`, state.models.filter(model => !model.isDecision))
   if (state.modelWindow?.override) values.set(`context-override-v1:${encodeURIComponent(JSON.stringify([state.endpoint, state.modelWindow.model]))}`, state.modelWindow.override)
   const writes: string[] = []
+  const reads: string[] = []
   const processes: Parameters<Hook<'process.run'>>[1][] = []
   const clock = mock.clock(on)
   let fetch: Hook<'http.fetch'> = () => { throw new Error('Offline fixture') }
@@ -48,7 +49,10 @@ function setup(on: On, initialState = initial, entrypoint?: string) {
     if (e.key === 'activity' && result.value?.isSet) state.activity = structuredClone(e.value.value)
     return result
   })
-  on('store.get', async (_, e) => ({ value: e.key === 'connection-v1' && connectionRead ? await connectionRead() : values.get(e.key) }))
+  on('store.get', async (_, e) => {
+    reads.push(e.key)
+    return { value: e.key === 'connection-v1' && connectionRead ? await connectionRead() : values.get(e.key) }
+  })
   on('store.delete', (_, e) => { values.delete(e.key); return { value: undefined } })
   on('store.set', (_, e) => {
     if (e.key === failedStoreKey) throw new Error('Cannot save defaults')
@@ -57,7 +61,7 @@ function setup(on: On, initialState = initial, entrypoint?: string) {
     return { value: undefined }
   })
   return {
-    writes, values, clock, processes,
+    writes, reads, values, clock, processes,
     desktopContext: (size: number) => { desktopContext = String(size) },
     http: (handler: Hook<'http.fetch'>) => { fetch = handler },
     session: (id: string) => { sessionId = id },
@@ -134,6 +138,47 @@ test('opening either picker shares cached discovery and refreshes native rows wh
   expect(f.processes).toHaveLength(2)
   expect(JSON.parse(f.processes[1]!.init!.stdin!).models).toEqual(f.state().models)
   expect(f.values.has('preference-defaults-v1')).toBe(false)
+  await ui.unmount()
+})
+
+test('status bar redraws reuse their store reads until preferences change', async ($, on) => {
+  const f = setup(on)
+  const summary = async () => JSON.stringify(await ui.find({ key: 'summary' }))
+  const ui = await $.ui.mount({ plugin: 'ollama', surface: 'terminal', component: 'AbovePrompt', requestId: 'redraws', props })
+  await f.clock.settle()
+  expect(await summary()).toContain('First')
+  const before = f.reads.length
+  for (let redraw = 0; redraw < 3; redraw++) await ui.redraw(props)
+  expect(f.reads.slice(before)).toEqual([])
+  await $.command.run({ command: 'ollama', args: 'model second', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
+  await ui.redraw(props)
+  expect(await summary()).toContain('Second')
+  await ui.unmount()
+})
+
+test('the bar follows changes from another process on status and on the next prompt', async ($, on) => {
+  const f = setup(on, { ...initial, preferences: { ...initial.preferences, enabled: false } }, 'claude-desktop')
+  f.http(() => ({ value: { status: 200, ok: true, headers: {}, text: '{"models":[],"capabilities":["tools"]}' } }))
+  on('settings.read', () => ({ value: {} }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  const ui = await $.ui.mount({ plugin: 'ollama', surface: 'desktop', component: 'AbovePrompt', requestId: 'shared', props })
+  const mode = async () => (await ui.find({ key: 'compact-mode' }))?.props.value
+  const prompt = () => $.prompt.submit({ text: 'Hello', wait: false, origin: { kind: 'composer' } })
+  expect(await mode()).toBe('never')
+  f.values.set('preferences:ui-test:enabled', { version: 1, value: true })
+  const status = await $.command.run({ command: 'ollama', args: 'status', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
+  expect(status.text).toBe('Ollama · Full · first')
+  await ui.redraw(props)
+  expect(await mode()).toBe('full')
+  await prompt()
+  f.values.set('preferences:ui-test:model', { version: 1, value: 'second' })
+  await prompt()
+  await ui.redraw(props)
+  expect(await ui.find({ type: 'Text', text: 'Second' })).toBeDefined()
+  f.values.set('preferences:ui-test:enabled', { version: 1, value: false })
+  await prompt()
+  await ui.redraw(props)
+  expect(await mode()).toBe('never')
   await ui.unmount()
 })
 

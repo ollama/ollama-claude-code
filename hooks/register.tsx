@@ -3,12 +3,15 @@ import { loadPreferences, savePreferences } from './settings'
 import type { Preferences } from './settings'
 import { getConnection, saveConnection } from './ollama'
 import { loadModels, syncNativePicker } from './discovery'
-import { copyChatPreferences, getPreferences, notice, preferenceOwner, readView, rememberClear, updateView } from './runtime'
+import {
+  copyChatPreferences, forgetAliasedPreferences, getPreferences, invalidatePreferences, notice,
+  preferenceOwner, preferenceRevision, preferencesForRender, readView, rememberClear, updateView,
+} from './runtime'
 import { modeLabels, renderUI } from './ui'
 import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, recordWorkerResponse } from './execution'
 import { isCurrentMainSwitch, modelSwitched, refreshModelCatalog } from './models'
 import { refreshConfiguredWindow, resetWindows, saveModelWindow } from './window'
-import { composeRoutingContext, submitRoutingContext, refreshQueuedRoutingContext } from './context'
+import { composeRoutingContext, forgetRoutingContext, submitRoutingContext, refreshQueuedRoutingContext } from './context'
 import { clearFinishedAgents, readActivity, resetActivity, toggleActivity } from './activity'
 import { readAppearance, refreshAppearance } from './appearance'
 import { stopPulse } from './activity-view'
@@ -21,8 +24,8 @@ function message(error: unknown): string {
 }
 
 let refreshVersion = 0
-let preferenceRevision = 0
 let refreshedSession = ''
+let showSpeed: Promise<boolean> | undefined
 
 async function refresh($: EngineInterface, requested = false, ifStale = false): Promise<void> {
   const version = ++refreshVersion
@@ -56,7 +59,7 @@ async function refresh($: EngineInterface, requested = false, ifStale = false): 
 }
 
 async function persist($: EngineInterface, patch: Partial<Preferences>, owner?: string): Promise<void> {
-  preferenceRevision++
+  invalidatePreferences()
   const sessionId = owner ?? await $.session.id()
   const savedOwner = await preferenceOwner($, sessionId)
   try {
@@ -71,6 +74,8 @@ async function persist($: EngineInterface, patch: Partial<Preferences>, owner?: 
     const preferences = await loadPreferences($, savedOwner).catch(() => undefined)
     if (preferences && await $.session.id() === sessionId) await updateView($, current => ({ ...current, preferences }))
     throw error
+  } finally {
+    invalidatePreferences()
   }
 }
 
@@ -122,6 +127,7 @@ export const register: Register = on => {
     await refreshAppearance($).catch(() => undefined)
     await $.command.register({ name: 'ollama', description: 'Configure Ollama for this chat', argumentHint: '[model [MODEL] | full | subagent | off | status | uninstall]', immediate: true })
     await refresh($).catch(() => undefined)
+    void forgetAliasedPreferences($).catch(() => undefined)
     return started
   })
 
@@ -153,7 +159,7 @@ export const register: Register = on => {
     const owner = e.session_id
     const result = await next(e)
     if (!['command', 'picker', 'sdk'].includes(e.source) || !await isCurrentMainSwitch($, e)) return result
-    preferenceRevision++
+    invalidatePreferences()
     try {
       const preferences = await modelSwitched($, e)
       if (preferences && await $.session.id() === owner) await updateView($, current => ({ ...current, preferences, notice: '' }))
@@ -161,6 +167,7 @@ export const register: Register = on => {
       const preferences = await getPreferences($).catch(() => undefined)
       if (await $.session.id() === owner) await updateView($, current => ({ ...current, ...(preferences ? { preferences } : {}), notice: message(error) }))
     }
+    invalidatePreferences()
     await refreshConfiguredWindow($).catch(() => undefined)
     return result
   })
@@ -168,7 +175,9 @@ export const register: Register = on => {
   on('session.end', async ($, e, next) => {
     if (await isLaunched($)) return next(e)
     stopPulse()
+    invalidatePreferences()
     if (e.reason === 'clear') rememberClear(e.sessionId)
+    forgetRoutingContext(e.sessionId)
     await resetWindows($).catch(() => undefined)
     return next(e)
   })
@@ -176,7 +185,7 @@ export const register: Register = on => {
   on('command.run', async ($, e, next) => {
     if (await isLaunched($)) return next(e)
     if (!['clear', 'new', 'reset', 'branch', 'resume'].includes(e.command)) return next(e)
-    preferenceRevision++
+    invalidatePreferences()
     refreshVersion++
     const before = await $.session.id()
     const result = await next(e)
@@ -188,6 +197,7 @@ export const register: Register = on => {
       await updateView($, current => ({ ...current, preferences, notice: '' }))
       if (after !== refreshedSession) await refresh($)
     } catch (error) { await notice($, message(error)).catch(() => undefined) }
+    invalidatePreferences()
     return result
   })
 
@@ -288,11 +298,12 @@ export const register: Register = on => {
       return next(e)
     }
     const owner = await $.session.id()
-    const preferences = await getPreferences($).catch(() => undefined)
+    const preferences = await preferencesForRender($, owner).catch(() => undefined)
     const current = await readView($)
     const activity = await readActivity($).catch(() => undefined)
     const appearance = await readAppearance($).catch(() => ({ isDark: true }))
-    const showResponseSpeed = (await $.store.get(SHOW_RESPONSE_SPEED).catch(() => false)) === true
+    showSpeed ??= $.store.get(SHOW_RESPONSE_SPEED).then(value => value === true, () => { showSpeed = undefined; return false })
+    const showResponseSpeed = await showSpeed
     const state = { ...current, ...(preferences ? { preferences } : {}), activity, ...appearance, showResponseSpeed }
     return renderUI($, e, state, {
       setMode: async value => {
@@ -304,6 +315,7 @@ export const register: Register = on => {
       setShowResponseSpeed: async show => {
         try {
           await $.store.set(SHOW_RESPONSE_SPEED, show)
+          showSpeed = Promise.resolve(show)
           $.ui.invalidate('ui.render')
         } catch (error) { if (await $.session.id() === owner) await notice($, message(error)) }
       },

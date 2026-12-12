@@ -86,7 +86,7 @@ function envelope(value: unknown, allowV2 = false): { version: 1 | 2; value: unk
 
 // Read every field before initializing anything, so damaged or orphaned records
 // cannot be silently replaced by defaults. Store failures propagate to the UI.
-async function readStored($: EngineInterface, sessionId: string): Promise<SavedPreferences | undefined> {
+async function readStored($: EngineInterface, sessionId: string, migrate = true): Promise<SavedPreferences | undefined> {
   const base = key(sessionId)
   const saved = await $.store.get(base)
   const record = saved === undefined ? undefined : preferenceRecord(saved)
@@ -104,7 +104,7 @@ async function readStored($: EngineInterface, sessionId: string): Promise<SavedP
   }
   if (!record) return undefined
   const preferences = chatPreferences(record.value)
-  if (migrateRoles) {
+  if (migrateRoles && migrate) {
     // Freeze the old pick before a mode change. A concurrent :model edit
     // still wins because field records take precedence over this base record.
     await $.store.set(base, { version: 2, value: preferences })
@@ -124,12 +124,23 @@ async function readDefaults($: EngineInterface): Promise<SavedPreferences> {
   }
 }
 
-async function loadSaved($: EngineInterface, sessionId: string, defaults?: SavedPreferences): Promise<SavedPreferences> {
+// Never seed or migrate a destination just to prove another copy is redundant.
+export async function forgetRedundantPreferences($: EngineInterface, sessionId: string, owner: string, names: Set<string>): Promise<boolean> {
+  const base = key(sessionId)
+  const records = storedFields.map(field => `${base}:${field}`).filter(name => names.has(name))
+  if (!names.has(base) || names.size !== records.length + 1 || !await readStored($, owner, false)) return false
+  for (const name of records) await $.store.delete(name)
+  await $.store.delete(base)
+  return true
+}
+
+async function loadSaved($: EngineInterface, sessionId: string, defaults?: SavedPreferences, sourceId?: string): Promise<SavedPreferences> {
   const release = await lock(`chat:${key(sessionId)}`)
   try {
     const saved = await readStored($, sessionId)
     if (saved) return saved
-    const seed = defaults === undefined ? await readDefaults($) : preferenceRecord({ version: 2, value: defaults }).value
+    const source = sourceId && sourceId !== sessionId ? await readStored($, sourceId, false) : undefined
+    const seed = source ?? (defaults === undefined ? await readDefaults($) : preferenceRecord({ version: 2, value: defaults }).value)
     await $.store.set(key(sessionId), { version: 2, value: seed })
     return seed
   } finally {
@@ -195,7 +206,7 @@ export async function savePreferences($: EngineInterface, sessionId: string, pat
 }
 
 export async function copyPreferences($: EngineInterface, sourceId: string, targetId: string): Promise<Preferences> {
-  // Never hold both locks: clear/branch can overlap with edits to the source.
-  const source = await loadSaved($, sourceId)
-  return effectivePreferences(await loadSaved($, targetId, source))
+  // Only consult the source if the destination needs seeding. A Desktop
+  // process with no record of its own gets none.
+  return effectivePreferences(await loadSaved($, targetId, undefined, sourceId))
 }
