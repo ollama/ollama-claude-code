@@ -18,6 +18,7 @@ type Run = {
   model: string
   effort?: Thinking
   stepModel: string
+  resolvedModel?: string
   failed: boolean
   failure?: string
   noticeRevision?: number
@@ -36,6 +37,7 @@ type Run = {
   activityFailed?: boolean
   activityEffort?: Thinking
   forked?: boolean
+  turnId?: string
 }
 const turns = new Map<string, Run>()
 const agents = new Map<string, Run>()
@@ -47,6 +49,10 @@ const MAIN = 'main'
 const OUTSIDE_STEP = 'Claude Code requested an Ollama model outside an active inference step.'
 const CHOOSE_NATIVE = 'Choose a Claude model with /model for native requests.'
 const INVALID_CONNECTION = 'Could not read the Ollama connection settings. Check the address in Settings → Advanced.'
+
+function label(model: string): string {
+  return model.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 200)
+}
 
 async function fail($: EngineInterface, run: Run, phase: string, reason: string, response?: HttpResponse) {
   const status = response?.status
@@ -62,7 +68,7 @@ async function fail($: EngineInterface, run: Run, phase: string, reason: string,
   run.failure = phase === 'connection' ? detail
     : phase === 'history' ? `Ollama history failed: ${detail}`
     : `Ollama ${phase} failed${status ? ` (HTTP ${status})` : ''}: ${detail} Change model with /model or Ollama settings, then start a new turn.`
-  const model = run.model.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 200)
+  const model = label(run.model)
   if (phase === 'connection' && run.connection) invalidateStaleConnection(run.connection.base, false)
   try {
     const requestId = response ? header(response.headers, 'x-request-id') || null : run.requestId ?? null
@@ -202,6 +208,7 @@ export async function executionSpawn($: Parameters<Hook<'agent.spawn'>>[0], e: P
   }
   if (started.agentId && run && !agents.has(started.agentId)) {
     run.workflow = Boolean(e.workflow)
+    run.resolvedModel = started.model
     agents.set(started.agentId, run)
     await startAgentActivity($, run.sessionId, { id: started.agentId, model: run.model || '', confirmed: false, task: (e.description || e.prompt).replace(/\s+/g, ' ').trim().slice(0, 160), tokens: 0, running: true })
   }
@@ -260,10 +267,20 @@ export async function* executionStep($: Parameters<Hook<'turn.step'>>[0], e: Par
     run = await snapshot($, e.model, false)
     if (run) turns.set(e.turnId, run)
   }
+  // A failure ends its own turn. A live worker's next turn, such as one a
+  // message resumes, captures current settings instead of repeating it.
+  if (e.agentId && run?.failed && run.turnId && run.turnId !== e.turnId) {
+    const stale = run
+    run = Object.assign(await snapshot($, e.model, true), { workflow: stale.workflow, forked: stale.forked, resolvedModel: stale.resolvedModel })
+    agents.set(e.agentId, run)
+    await releaseWindow($, stale).catch(() => undefined)
+  }
   if (!run && e.agentId) run = await adoptWorker($, e.agentId, e.model)
   if (!run) return yield* next(e)
+  run.turnId = e.turnId
   // A fallback can change the host's model between steps of the same turn.
   run.stepModel = e.model
+  if (e.model === 'default' && !run.worker) run.resolvedModel = await $.session.model().catch(() => undefined)
   const routed = Boolean(run.model)
   const model = run.model || e.model
   run.accepted = false
@@ -402,7 +419,7 @@ export async function executionFetch($: Parameters<Hook<'http.fetch'>>[0], e: Pa
   const compacting = hasHeader(e.init.headers, 'x-claude-code-compaction')
   const loop = compacting ? compactionLoop(header(e.init.headers, 'x-claude-code-agent-id'))
     : header(e.init.headers, 'x-claude-code-agent-id') || (header(e.init.headers, 'x-claude-code-agent-type') ? forkedLoop() : MAIN)
-  const run = compacting ? compactions.get(loop) : loop ? inFlight.get(loop) : undefined
+  let run = compacting ? compactions.get(loop) : loop ? inFlight.get(loop) : undefined
   let body: Body
   try { body = JSON.parse(e.init.body) }
   catch { return run?.model ? fail($, run, 'preparation', 'The request body is invalid.') : next(e) }
@@ -437,6 +454,16 @@ export async function executionFetch($: Parameters<Hook<'http.fetch'>>[0], e: Pa
   // Matching the active step's chosen model AND a conversation marker prevents
   // unrelated permission classifiers, suggestions and tool-side calls routing.
   const auxiliary = tools.length > 0 && tools.every(tool => tool.input_schema === undefined)
+  // A tool's side request in this loop, such as WebFetch reading a page with
+  // the small model, names its own model and sends neither tools nor a thread.
+  // Handle it as it is between steps, rather than as this step's request.
+  if (run && !tools.length && !body.thread) {
+    // For a bare request, "default" alone cannot distinguish the main
+    // conversation from a tool's own model. Use the host's captured model.
+    const expected = run.stepModel === 'default' && body.model !== 'default'
+      ? run.resolvedModel || run.stepModel : run.stepModel
+    if (!matchesStepModel(body.model, expected)) run = undefined
+  }
   if (!run) {
     if (knownConversation && !auxiliary && body.model && await isOllamaModel($, body.model)) {
       // With no step to own this request, do not report a failure against the chat.
@@ -581,6 +608,13 @@ async function sendToOllama($: Parameters<Hook<'http.fetch'>>[0], run: Run, conn
       await updateView($, state => state.owner === run.sessionId && state.endpoint === base && state.connectionIssue === run.previousConnectionIssue
         ? { ...state, connected: true, connectionIssue: undefined } : state).catch(() => undefined)
       run.previousConnectionIssue = undefined
+    }
+    // A success on this model retires the failure notice it found showing,
+    // which otherwise stayed until a settings change.
+    const shown = run.previousNotice
+    if (shown?.startsWith(`Ollama ${label(run.model)} · `)) {
+      run.previousNotice = ''
+      await updateView($, state => state.owner === run.sessionId && state.notice === shown ? { ...state, notice: '' } : state).catch(() => undefined)
     }
     return response
   }

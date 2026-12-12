@@ -334,6 +334,24 @@ test('resuming an active worker retains its captured settings until completion',
   expect(f.sent.map(request => JSON.parse(String(request.init?.body)).model)).toEqual(['ollama-model', 'claude-native'])
 })
 
+test('a live worker whose turn failed starts its next turn with current settings', async () => {
+  const f = fixture('subagent')
+  const agentId = `${f.id}-worker`
+  await executionSpawn(f.engine, { parentModel: 'claude-native', prompt: 'Work', description: 'Work', subagentType: 'Explore' } as Parameters<Hook<'agent.spawn'>>[1],
+    (async () => ({ agentId, model: 'claude-native' })) as unknown as Parameters<Hook<'agent.spawn'>>[2])
+  const unavailable = Object.assign(async (e: FetchInput) => { f.sent.push(e); return { value: { ...ok.value, status: 503, ok: false } } },
+    { signal: f.controller.signal, origin: { plugin: 'engine', tier: 'core' } }) as unknown as FetchNext
+  await f.step(`${f.id}-failed`, 'claude-native', async model => {
+    expect((await executionFetch(f.engine, f.request(model, agentId), unavailable)).deny).toContain('HTTP 503')
+  }, agentId)
+  // The worker stays live (no turn.complete) while the user picks another model.
+  f.stored.set(`preferences:${f.id}`, { version: 1, value: { ...f.preferences, model: 'replacement-model' } })
+  await f.step(`${f.id}-next`, 'claude-native', async model => {
+    expect((await executionFetch(f.engine, f.request(model, agentId), f.transport)).deny).toBeUndefined()
+  }, agentId)
+  expect(f.sent.map(request => JSON.parse(String(request.init?.body)).model)).toEqual(['ollama-model', 'replacement-model'])
+})
+
 test('Off and Subagents preserve native model changes within the main turn', async () => {
   for (const enabled of [false, true]) {
     const f = fixture('subagent')
@@ -358,6 +376,48 @@ test('a conversation with a different model stops before either provider receive
     expect(retry.deny).toEqual(mismatch.deny)
   })
   expect(f.sent).toEqual([])
+})
+
+test('a tool-less request for another model during a routed step goes native and leaves the step routed', async () => {
+  const f = fixture()
+  // WebFetch reads a page with the small model while the step is in flight.
+  const side = () => {
+    const request = f.request('claude-small')
+    const { tools: _tools, ...body } = JSON.parse(String(request.init?.body))
+    return executionFetch(f.engine, { ...request, init: { ...request.init, body: JSON.stringify(body) } }, f.transport)
+  }
+  await f.step(f.id, 'claude-native', async model => {
+    expect((await side()).deny).toBeUndefined()
+    expect((await executionFetch(f.engine, f.request(model), f.transport)).deny).toBeUndefined()
+    expect((await side()).deny).toBeUndefined()
+  })
+  expect(f.sent.map(request => [request.url, JSON.parse(String(request.init?.body)).model])).toEqual([
+    ['https://api.anthropic.com/v1/messages', 'claude-small'],
+    ['http://127.0.0.1:11434/v1/messages', 'ollama-model'],
+    ['https://api.anthropic.com/v1/messages', 'claude-small'],
+  ])
+  expect(f.logs.filter(log => log.to === 'transcript')).toEqual([])
+})
+
+test('a side request cannot consume the default step or bypass the replay guard', async () => {
+  for (const withTools of [true, false]) {
+    const f = fixture()
+    f.setSessionModel('claude-opus-5-5[1m]')
+    const withoutTools = (model: string) => {
+      const request = f.request(model)
+      const { tools: _tools, ...body } = JSON.parse(String(request.init?.body))
+      return { ...request, init: { ...request.init, body: JSON.stringify(body) } }
+    }
+    await f.step(f.id, 'default', async () => {
+      const side = withoutTools('claude-small')
+      const main = withTools ? f.request('claude-opus-5-5') : withoutTools('claude-opus-5-5')
+      expect((await executionFetch(f.engine, side, f.transport)).deny).toBeUndefined()
+      expect((await executionFetch(f.engine, main, f.transport)).deny).toBeUndefined()
+      expect((await executionFetch(f.engine, side, f.transport)).deny).toBeUndefined()
+      expect((await executionFetch(f.engine, main, f.transport)).deny).toContain('cannot be replayed')
+    })
+    expect(f.sent.map(request => JSON.parse(String(request.init?.body)).model)).toEqual(['claude-small', 'ollama-model', 'claude-small'])
+  }
 })
 
 test('routes the resolved default and extended-context wire IDs without changing the host step', async () => {
@@ -1413,6 +1473,19 @@ test('routed failures publish one safe model-specific notice while retaining the
     expect(notice.includes('/model')).toBe(true)
     expect(notice.includes('secret')).toBe(false)
   }
+})
+
+test('a later success on the same model clears its failure notice and leaves other notices', async () => {
+  const f = fixture('full', true)
+  const unavailable = Object.assign(async () => ({ value: { ...ok.value, status: 503, ok: false } }),
+    { signal: f.controller.signal, origin: { plugin: 'engine', tier: 'core' } }) as unknown as FetchNext
+  await f.step(f.id, 'claude-native', async model => { await executionFetch(f.engine, f.request(model), unavailable) })
+  expect((await readView(f.engine)).notice).toContain('Ollama ollama-model · response · HTTP 503')
+  await f.step(`${f.id}-recovered`, 'claude-native', async model => { await executionFetch(f.engine, f.request(model), f.transport) })
+  expect((await readView(f.engine)).notice).toBe('')
+  await updateView(f.engine, state => ({ ...state, notice: 'Could not save this change. Try again.' }))
+  await f.step(`${f.id}-saved`, 'claude-native', async model => { await executionFetch(f.engine, f.request(model), f.transport) })
+  expect((await readView(f.engine)).notice).toBe('Could not save this change. Try again.')
 })
 
 test('late failures cannot overwrite a new chat, newer turn, model choice or retry notice', async () => {
