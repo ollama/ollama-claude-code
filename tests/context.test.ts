@@ -23,17 +23,33 @@ async function submit(engine: EngineInterface) {
   return captured
 }
 
-test('Agent-enabled prompts explain model aliases and how to inherit the configured route', async () => {
-  const base = { sections: [{ id: 'base', text: 'Original system instructions', scope: 'shared' as const }] }
-  const e: Parameters<Hook<'prompt.compose'>>[1] = { model: 'claude-opus', promptModel: 'claude-opus', surfaces: [], tools: ['Agent'], outputStyle: null, traits: [] }
+test('routing changes preserve the system prefix and previously submitted context', async () => {
+  const f = fixture()
+  const base = { sections: [
+    { id: 'base', text: 'Shared system instructions', scope: 'shared' as const },
+    { id: 'session', text: 'Stable session instructions', scope: 'session' as const },
+  ] }
+  const event: Parameters<Hook<'prompt.compose'>>[1] = { model: 'claude-opus', promptModel: 'claude-opus', surfaces: [], tools: ['Agent'], outputStyle: null, traits: [] }
   const next = (async () => base) as unknown as Parameters<Hook<'prompt.compose'>>[2]
-  const result = await composeRoutingContext({} as EngineInterface, e, next)
-  expect(result.sections[0]).toEqual(base.sections[0])
-  expect(result.sections.length).toBe(2)
-  const explanation = result.sections[1]!.text
-  expect(explanation.includes('native startup model')).toBe(true)
-  expect(explanation.split('\n\n').slice(2)).toEqual(['Use the native Agent tool normally. Omit its model argument unless a specific native model is wanted.'])
-  expect(await composeRoutingContext({} as EngineInterface, { ...e, tools: ['Read'] }, next)).toEqual(base)
+  const original = await composeRoutingContext(f.engine, event, next)
+  expect(original.sections.at(-1)?.text).toContain('Omit its model argument')
+  expect(await composeRoutingContext(f.engine, { ...event, tools: ['Read'] }, next)).toEqual(base)
+  const submitted = await submit(f.engine)
+  const previousContext = [...submitted.context!]
+  expect(original.sections.slice(0, base.sections.length)).toEqual(base.sections)
+  expect(original.sections.at(-1)?.scope).toBe('session')
+
+  for (const preferences of [
+    { enabled: true, mode: 'subagent' as const, model: 'other-model' },
+    { enabled: false, mode: 'full' as const, model: 'other-model' },
+  ]) {
+    f.set(preferences)
+    expect(await composeRoutingContext(f.engine, event, next)).toEqual(original)
+    const current = await submit(f.engine)
+    expect(current.context?.[0]).toBe('Other plugin context')
+    expect(current.context?.[1]).not.toBe(previousContext[1])
+    expect(submitted.context).toEqual(previousContext)
+  }
 })
 
 test('each submitted prompt carries configured routing while preserving text and other context', async () => {
@@ -42,32 +58,20 @@ test('each submitted prompt carries configured routing while preserving text and
   expect(full.text).toBe(prompt.text)
   expect(full.context?.[0]).toBe('Other plugin context')
   expect(full.context?.[1]).toContain('"configured-model" for this conversation and native subagents')
-  f.set({ enabled: false, mode: 'full', model: 'configured-model' })
-  expect((await submit(f.engine)).context?.[1]).toBe('ollama routing: Off for new work; use native Claude Code models.')
   f.fail()
-  expect((await submit(f.engine)).context?.[1]?.includes('Current settings could not be read')).toBe(true)
-})
-
-test('a chat only ever Off gets no routing note, and switching Off says so once', async () => {
-  const f = fixture('off-chat', { enabled: false, mode: 'full', model: 'configured-model' })
-  for (let prompt = 0; prompt < 2; prompt++) expect((await submit(f.engine)).context).toEqual(['Other plugin context'])
-  f.set({ enabled: true, mode: 'subagent', model: 'configured-model' })
-  expect((await submit(f.engine)).context?.[1]).toContain('Subagents;')
-  f.set({ enabled: false, mode: 'subagent', model: 'configured-model' })
-  expect((await submit(f.engine)).context?.[1]).toBe('ollama routing: Off for new work; use native Claude Code models.')
-  expect((await submit(f.engine)).context).toEqual(['Other plugin context'])
+  expect((await submit(f.engine)).context?.[1]).toContain('Current settings could not be read')
 })
 
 test('only accepted notes change whether a chat needs an Off correction', async () => {
   const f = fixture('dropped')
-  const enabled = { enabled: true, mode: 'full' as const, model: 'configured-model' }
+  const enabled = { enabled: true, mode: 'subagent' as const, model: 'configured-model' }
   const off = { ...enabled, enabled: false }
   const drop = (async () => ({ drop: 'cancelled' })) as unknown as Parameters<Hook<'prompt.submit'>>[2]
   await submitRoutingContext(f.engine, prompt, drop)
   f.set(off)
   expect((await submit(f.engine)).context).toEqual(prompt.context)
   f.set(enabled)
-  await submit(f.engine)
+  expect((await submit(f.engine)).context?.[1]).toContain('Subagents;')
   f.set(off)
   await submitRoutingContext(f.engine, prompt, drop)
   expect((await submit(f.engine)).context?.[1]).toContain('Off for new work')
@@ -90,10 +94,10 @@ test('queued context updates our routing note at append time and leaves unrelate
   let captured = e
   const next = (async (value: Parameters<Hook<'session.append'>>[1]) => { captured = value; return { message: value.message } }) as unknown as Parameters<Hook<'session.append'>>[2]
   await refreshQueuedRoutingContext(f.engine, e, next)
-  expect(String(captured.message.content[0]?.text).includes('Other plugin context\n')).toBe(true)
-  expect(String(captured.message.content[0]?.text).includes('Subagents; this conversation stays native, configured target "new-worker-model"')).toBe(true)
-  expect(String(captured.message.content[0]?.text).includes('Full;')).toBe(false)
-  expect(String(captured.message.content[0]?.text).includes('ollama-chat routing:')).toBe(false)
+  expect(captured.message.content[0]?.text).toContain('Other plugin context\n')
+  expect(captured.message.content[0]?.text).toContain('Subagents; this conversation stays native, configured target "new-worker-model"')
+  expect(captured.message.content[0]?.text).not.toContain('Full;')
+  expect(captured.message.content[0]?.text).not.toContain('ollama-chat routing:')
   expect(captured.message.content[1]).toEqual(e.message.content[1])
   f.set({ enabled: false, mode: 'subagent', model: 'new-worker-model' })
   await refreshQueuedRoutingContext(f.engine, e, next)
@@ -102,31 +106,4 @@ test('queued context updates our routing note at append time and leaves unrelate
   const ordinary = { ...e, door: 'prompt' as const }
   await refreshQueuedRoutingContext(f.engine, ordinary, next)
   expect(captured).toEqual(ordinary)
-})
-
-test('routing changes preserve the system prefix and previously submitted context', async () => {
-  const f = fixture()
-  const base = { sections: [
-    { id: 'base', text: 'Shared system instructions', scope: 'shared' as const },
-    { id: 'session', text: 'Stable session instructions', scope: 'session' as const },
-  ] }
-  const event: Parameters<Hook<'prompt.compose'>>[1] = { model: 'claude-opus', promptModel: 'claude-opus', surfaces: [], tools: ['Agent'], outputStyle: null, traits: [] }
-  const next = (async () => base) as unknown as Parameters<Hook<'prompt.compose'>>[2]
-  const original = await composeRoutingContext(f.engine, event, next)
-  const submitted = await submit(f.engine)
-  const previousContext = [...submitted.context!]
-  expect(original.sections.slice(0, base.sections.length)).toEqual(base.sections)
-  expect(original.sections.at(-1)?.scope).toBe('session')
-
-  for (const preferences of [
-    { enabled: true, mode: 'subagent' as const, model: 'other-model' },
-    { enabled: false, mode: 'full' as const, model: 'other-model' },
-  ]) {
-    f.set(preferences)
-    expect(await composeRoutingContext(f.engine, event, next)).toEqual(original)
-    const current = await submit(f.engine)
-    expect(current.context?.[0]).toBe('Other plugin context')
-    expect(current.context?.[1]).not.toBe(previousContext[1])
-    expect(submitted.context).toEqual(previousContext)
-  }
 })

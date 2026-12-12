@@ -47,19 +47,21 @@ test('opening a cold picker reads only the local and cloud lists regardless of m
   expect(cloud.requests).toEqual([CLOUD_CATALOG])
 })
 
-test('a rediscovered model list is written to the store only when it changes', async () => {
-  const f = fixture('unchanged-discovery')
+test('refresh skips identical writes but repairs a snapshot changed by another process', async () => {
+  const f = fixture('shared-snapshot')
   const key = `model-discovery-v2:${encodeURIComponent(f.connection.base)}`
+  const first = await loadModels(f.engine, f.connection)
+  f.advance(500)
   await loadModels(f.engine, f.connection, true)
-  f.advance(1000)
-  await loadModels(f.engine, f.connection, true)
-  expect(f.writes.filter(name => name === key)).toHaveLength(1)
-  f.models(['new-local'])
-  await loadModels(f.engine, f.connection, true)
-  expect(f.writes.filter(name => name === key)).toHaveLength(2)
+  expect(f.writes).toEqual([key])
+  f.values.set(key, { at: 500, complete: true, models: [{ ...first.models[0], name: 'other' }] })
+  f.advance(500)
+  const live = await loadModels(f.engine, f.connection, true)
+  expect(f.writes).toEqual([key, key])
+  expect(f.values.get(key)).toEqual({ at: 1000, complete: true, models: live.models })
 })
 
-test('a new session reuses another session complete discovery from the last five minutes', async () => {
+test('a new session reuses a fresh catalog only while its endpoint is reachable', async () => {
   const saved = [{ name: 'shared', isCloud: false, isDecision: false, contextLength: 0, efforts: [] }]
   for (const [name, age, unreachable] of [['fresh-discovery', 60000, false], ['stale-discovery', 300000, false], ['unreachable-discovery', 60000, true]] as const) {
     const f = fixture(name)
@@ -70,7 +72,7 @@ test('a new session reuses another session complete discovery from the last five
     const discovery = await loadModels(f.engine, f.connection)
     if (name !== 'fresh-discovery') {
       // A complete discovery records when it finished, for the next session.
-      expect(f.requests.length).toBeGreaterThan(0)
+      expect(f.requests).toContain(CLOUD_CATALOG)
       expect(f.values.get(key)).toEqual({ at: 600000, complete: true, models: discovery.models })
       continue
     }
@@ -98,16 +100,6 @@ test('a partial refresh cannot inherit an earlier complete timestamp, even with 
   next.offline(true)
   expect(await loadModels(next.engine, next.connection)).toMatchObject({ complete: false, connected: false, models: first.models })
   expect(next.requests).toContain(CLOUD_CATALOG)
-})
-
-test('refresh compares against the shared snapshot after another process changes it', async () => {
-  const f = fixture('shared-snapshot')
-  const key = `model-discovery-v2:${encodeURIComponent(f.connection.base)}`
-  const first = await loadModels(f.engine, f.connection)
-  f.values.set(key, { at: 1, complete: true, models: [{ ...first.models[0], name: 'other' }] })
-  f.advance(1000)
-  const live = await loadModels(f.engine, f.connection, true)
-  expect(f.values.get(key)).toEqual({ at: 1000, complete: true, models: live.models })
 })
 
 test('legacy timestamps and damaged snapshots cannot authorize removal of picker rows', async () => {
