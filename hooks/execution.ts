@@ -4,14 +4,22 @@ import { getPreferences, readView, updateView } from './runtime'
 import { getConnection, prepareRequest, OllamaConnectionError, OllamaRequestError } from './ollama'
 import { invalidateStaleConnection } from './discovery'
 import type { Connection } from './ollama'
-import { toOllamaBody, toolResultsMatch, wholeRequest, withoutUnsignedThinking, workerContinuation } from './route'
+import { matchingReply, toOllamaBody, toolResultsMatch, wholeRequest, withoutUnsignedThinking } from './route'
 import { captureWindow, releaseWindow } from './window'
 import { isOllamaModel } from './models'
+import { forgetTemplate, loadTemplate, saveTemplate } from './templates'
 import { activityTime, recordOllamaUsage, startAgentActivity, startMainActivity, updateAgentActivity, updateMainActivity } from './activity'
 import { redactResponseBody } from './diagnostics'
 
+export { moveLegacyTemplates } from './templates'
+
 type Body = Parameters<typeof toOllamaBody>[0]
-type HistoryEntry = { request: Body; replyUuid?: string }
+type HistoryEntry = {
+  request: Body
+  turnId?: string
+  rows?: Parameters<typeof matchingReply>[0]
+  replyUuid?: string
+}
 type Run = {
   sessionId: string
   connection?: Connection
@@ -27,9 +35,8 @@ type Run = {
   worker?: boolean
   accepted: boolean
   requestId?: string
-  lastRequest?: Body
+  retired?: boolean
   workflow?: boolean
-  workerReply?: Parameters<typeof workerContinuation>[1]
   output?: number
   measuredOutput?: number
   duration?: number
@@ -45,6 +52,7 @@ const inFlight = new Map<string, Run>()
 const compactions = new Map<string, Run>()
 const history = new Map<string, HistoryEntry>()
 const noticeRevisions = new Map<string, number>()
+let noticeSequence = 0
 const MAIN = 'main'
 const OUTSIDE_STEP = 'Claude Code requested an Ollama model outside an active inference step.'
 const CHOOSE_NATIVE = 'Choose a Claude model with /model for native requests.'
@@ -91,10 +99,10 @@ async function fail($: EngineInterface, run: Run, phase: string, reason: string,
     const effort = run.worker ? 'subagentEffort' : 'fullEffort'
     try {
       const preferences = await getPreferences($)
-      if (owner === await $.session.id() && (noticeRevisions.get(owner) ?? 0) === run.noticeRevision &&
+      if (owner === await $.session.id() && noticeRevisions.get(owner) === run.noticeRevision &&
           preferences.enabled && (run.worker || preferences.mode === 'full') && preferences.model === run.model && preferences[effort] === run.effort) {
         await updateView($, current => {
-          if (current.owner !== owner || (noticeRevisions.get(owner) ?? 0) !== run.noticeRevision ||
+          if (current.owner !== owner || noticeRevisions.get(owner) !== run.noticeRevision ||
               current.notice !== run.previousNotice || !current.preferences.enabled || (!run.worker && current.preferences.mode !== 'full') ||
               current.preferences.model !== run.model || current.preferences[effort] !== run.effort) return current
           if (phase === 'connection') {
@@ -111,47 +119,37 @@ async function fail($: EngineInterface, run: Run, phase: string, reason: string,
   return { deny: run.failure }
 }
 
-function historyKey(run: Run, loop: string): string {
-  return JSON.stringify([run.sessionId, loop])
+function historyKey(sessionId: string, loop: string): string {
+  return JSON.stringify([sessionId, loop])
 }
 
-const TEMPLATE_PREFIX = 'request-template-v1:'
-const MAX_TEMPLATE_BYTES = 256_000
-const MAX_TEMPLATES = 8
-
-function templateKey(run: Run, loop: string): string {
-  return `${TEMPLATE_PREFIX}${historyKey(run, loop)}`
+// A chat's last request stays in memory for its continuations, the whole
+// conversation for a routed chat. Once its session ends (a terminal /clear
+// or /resume keeps the process), a later resume rebuilds from the saved
+// template instead. Subagents still running keep theirs until they complete.
+export function forgetChat(sessionId: string): void {
+  history.delete(historyKey(sessionId, MAIN))
+  noticeRevisions.delete(sessionId)
+  // A session can end before turn.complete. Keep an in-flight step's guard
+  // until its finally block, but release its transcript immediately.
+  for (const [turnId, run] of turns) {
+    if (run.sessionId !== sessionId) continue
+    run.retired = true
+    turns.delete(turnId)
+  }
 }
 
-function template(value: unknown): Body | undefined {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
-  const saved = value as Record<string, unknown>
-  if (saved.version !== 1 || Object.keys(saved).some(key => !['version', 'system', 'tools'].includes(key))) return undefined
-  if (typeof saved.system !== 'string' && !Array.isArray(saved.system)) return undefined
-  if (saved.tools !== undefined && !Array.isArray(saved.tools)) return undefined
-  if (new TextEncoder().encode(JSON.stringify(saved)).byteLength > MAX_TEMPLATE_BYTES) return undefined
-  const blocks = [...(Array.isArray(saved.system) ? saved.system : []), ...(Array.isArray(saved.tools) ? saved.tools : [])]
-  if (blocks.some(block => !block || typeof block !== 'object' || Array.isArray(block))) return undefined
-  return { system: saved.system as Body['system'], ...(saved.tools !== undefined ? { tools: saved.tools as Body['tools'] } : {}) }
-}
-
-async function saveTemplate($: EngineInterface, run: Run, loop: string, body: Body): Promise<void> {
-  try {
-    const value = { version: 1, system: body.system, tools: body.tools }
-    if (!template(value)) return
-    const key = templateKey(run, loop)
-    const keys = (await $.store.keys()).filter(one => one.startsWith(TEMPLATE_PREFIX) && one !== key)
-    for (const old of keys.slice(0, Math.max(0, keys.length - MAX_TEMPLATES + 1))) await $.store.delete(old)
-    await $.store.set(key, value)
-  } catch { /* A cache failure never changes delivery or recovery. */ }
+function templateOnly({ system, tools }: Body): HistoryEntry {
+  return { request: { system, tools } }
 }
 
 function remember($: EngineInterface, run: Run, loop: string, body: Body): void {
-  run.lastRequest = body
-  history.set(historyKey(run, loop), { request: body })
+  if (run.retired) return
+  const key = historyKey(run.sessionId, loop)
+  history.set(key, run.model ? { request: body, turnId: run.turnId, rows: [] } : templateOnly(body))
   // Cache only the exact system/tool template, never messages or HTTP headers.
   // Do not hold an accepted native stream open for optional disk persistence.
-  void saveTemplate($, run, loop, body)
+  void saveTemplate($, key, body).catch(() => undefined)
 }
 
 async function continuesRememberedReply($: EngineInterface, entry?: HistoryEntry): Promise<boolean> {
@@ -164,10 +162,13 @@ async function continuesRememberedReply($: EngineInterface, entry?: HistoryEntry
 
 async function forwardNative($: EngineInterface, run: Run, loop: string, e: Parameters<Hook<'http.fetch'>>[1], next: Parameters<Hook<'http.fetch'>>[2], body: Body) {
   // The native engine resolves aliases when starting a step; raw HTTP cannot.
-  if (typeof e.init?.body === 'string' && JSON.parse(e.init.body).model === 'default') return { deny: CHOOSE_NATIVE }
+  // body is this request parsed once already; a cleaned copy keeps its model.
+  if (body.model === 'default') return { deny: CHOOSE_NATIVE }
   const result = await next(e)
-  if (result.value?.ok) {
-    if ((body.thread === undefined || body.thread.type === 'create') && body.system !== undefined) remember($, run, loop, { ...body, thread: undefined })
+  // Only a later Ollama continuation reads this, and it takes the messages from
+  // the transcript. Keep the system prompt and tools, not the conversation.
+  if (result.value?.ok && (body.thread === undefined || body.thread.type === 'create') && body.system !== undefined) {
+    remember($, run, loop, body)
   }
   return result
 }
@@ -182,8 +183,9 @@ async function snapshot($: EngineInterface, stepModel: string, worker: boolean):
   const model = enabled ? preferences.model : ''
   const effort = worker ? preferences.subagentEffort : preferences.fullEffort
   const view = await readView($).catch(() => undefined)
+  if (!noticeRevisions.has(sessionId)) noticeRevisions.set(sessionId, ++noticeSequence)
   const run: Run = { sessionId, stepModel, model, effort, failed: false, accepted: false, worker, previousNotice: view?.notice,
-    previousConnectionIssue: view?.connectionIssue, noticeRevision: noticeRevisions.get(sessionId) ?? 0 }
+    previousConnectionIssue: view?.connectionIssue, noticeRevision: noticeRevisions.get(sessionId) }
   if (model) {
     try {
       run.connection = { ...await getConnection($) }
@@ -231,16 +233,24 @@ async function adoptWorker($: EngineInterface, agentId: string, stepModel: strin
   return run
 }
 
-export const recordWorkerResponse: Hook<'session.append'> = async (_, e, next) => {
-  const run = e.agentId ? agents.get(e.agentId) : undefined
-  if (!run?.accepted || !run.workerReply || e.message.role !== 'assistant') return next(e)
+export const recordResponse: Hook<'session.append'> = async ($, e, next) => {
+  if (e.message.role !== 'assistant' || (!e.agentId && !turns.size)) return next(e)
+  const worker = e.agentId ? agents.get(e.agentId) : undefined
+  const owner = e.agentId ? worker?.sessionId : await $.session.id().catch(() => undefined)
+  const entry = owner && history.get(historyKey(owner, e.agentId ?? MAIN))
+  if (!entry || !entry.rows || !entry.turnId) return next(e)
+  const run = worker ?? turns.get(entry.turnId)
+  if (!run?.accepted || run.turnId !== entry.turnId) return next(e)
 
-  // Reserve the row's position before awaiting the host's final content.
-  const rows = run.workerReply
+  // Reserve the row before awaiting the host so parallel appends stay ordered.
+  const rows = entry.rows
   const index = rows.length
   rows.push(undefined)
   const result = await next(e)
-  if (result.message?.role === 'assistant') rows[index] = result.message.content
+  if (entry.rows === rows && result.message?.role === 'assistant') {
+    rows[index] = result.message.content
+    if (index === rows.length - 1) entry.replyUuid = result.uuid
+  }
   return result
 }
 
@@ -263,7 +273,7 @@ export async function* executionStep($: Parameters<Hook<'turn.step'>>[0], e: Par
   let run = e.agentId ? agents.get(e.agentId) : turns.get(e.turnId)
   if (!run && !e.agentId) {
     const owner = await $.session.id()
-    noticeRevisions.set(owner, (noticeRevisions.get(owner) ?? 0) + 1)
+    noticeRevisions.set(owner, ++noticeSequence)
     run = await snapshot($, e.model, false)
     if (run) turns.set(e.turnId, run)
   }
@@ -338,8 +348,14 @@ export async function executionCompact($: Parameters<Hook<'session.compact'>>[0]
         failed: false, accepted: false, worker: true, workflow: worker.workflow }
     : await snapshot($, await $.session.model(), false)
   compactions.set(loop, run)
+  const key = historyKey(run.sessionId, loop)
+  const previous = history.get(key)
   try {
     const result = await next(e)
+    // Compaction can keep the last reply's UUID while replacing its entire prefix.
+    if (result.messages && previous && history.get(key) === previous) {
+      history.set(key, templateOnly(previous.request))
+    }
     if (run.accepted && 'usage' in result && result.usage) await recordOllamaUsage($, run.sessionId, { ...result.usage, model: run.model }).catch(() => undefined)
     return result
   } finally {
@@ -349,41 +365,54 @@ export async function executionCompact($: Parameters<Hook<'session.compact'>>[0]
 }
 
 export async function executionComplete($: Parameters<Hook<'turn.complete'>>[0], e: Parameters<Hook<'turn.complete'>>[1], next: Parameters<Hook<'turn.complete'>>[2]) {
+  const agent = e.agentId
+  const run = agent ? agents.get(agent) : turns.get(e.turnId)
+  // The host can reuse an agent ID before delivering a previous completion.
+  // Check again after callbacks that may have started the replacement turn.
+  if (!run) return next(e)
+  // An agent can be cancelled before its first step supplies a turn ID.
+  run.turnId ??= e.turnId
+  if (run.turnId !== e.turnId) return next(e)
+  const current = () => run.turnId === e.turnId && (agent ? agents.get(agent) : turns.get(e.turnId)) === run
   let completed = false
-  const run = e.agentId ? agents.get(e.agentId) : turns.get(e.turnId)
   try {
-    if (run?.model && !run.failed && !e.isAborted) {
+    if (run.model && !run.failed && !e.isAborted) {
       if (e.reason === 'error') await fail($, run, 'response', 'Claude Code reported an API error before the answer finished.')
       if (e.reason === 'refusal') await fail($, run, 'refusal', 'The model declined the request.')
     }
     const result = await next(e)
     completed = true
     return result
-  }
-  finally {
-    if (e.agentId) {
-      if (run) {
-        await updateAgentActivity($, run.sessionId, e.agentId, row => ({ ...row, running: false, failed: run.failed || run.activityFailed || !completed || e.isAborted || e.reason !== 'answer' }))
+  } finally {
+    if (agent && current()) {
+      await updateAgentActivity($, run.sessionId, agent, row => current()
+        ? { ...row, running: false, failed: run.failed || run.activityFailed || !completed || e.isAborted || e.reason !== 'answer' } : row)
+      if (current()) {
+        agents.delete(agent)
+        if (inFlight.get(agent) === run) inFlight.delete(agent)
+        history.delete(historyKey(run.sessionId, agent))
+        void forgetTemplate($, historyKey(run.sessionId, agent)).catch(() => undefined)
         await releaseWindow($, run).catch(() => undefined)
-        history.delete(historyKey(run, e.agentId))
-        void $.store.delete(templateKey(run, e.agentId)).catch(() => undefined)
       }
-      agents.delete(e.agentId)
-      inFlight.delete(e.agentId)
-    } else {
-      if (run) {
-        const entry = history.get(historyKey(run, MAIN))
-        if (completed && e.reason === 'answer' && !e.isAborted && run.accepted && !run.failed && entry && entry.request === run.lastRequest) {
+    } else if (!agent && current()) {
+      const entry = history.get(historyKey(run.sessionId, MAIN))
+      if (entry?.turnId === e.turnId) {
+        entry.rows = undefined
+        entry.turnId = undefined
+        if (!completed || e.reason !== 'answer' || e.isAborted || !run.accepted || run.failed) {
+          history.set(historyKey(run.sessionId, MAIN), templateOnly(entry.request))
+        } else if (!entry.replyUuid) {
           const rows = await $.session.messages({ last: 1 }).catch(() => undefined)
           const reply = Array.isArray(rows) ? rows.at(-1) : undefined
           if (reply?.role === 'assistant') entry.replyUuid = reply.uuid
         }
-        await updateMainActivity($, run.sessionId, { model: run.actualModel ?? (run.model || run.stepModel), target: run.model, effort: run.activityEffort, tokens: run.output ?? 0, ...(run.duration ? { tokensPerSecond: (run.measuredOutput ?? 0) * 1000 / run.duration } : {}), running: false })
-        await releaseWindow($, run).catch(() => undefined)
       }
-      turns.delete(e.turnId)
-      // A background worker owns its own snapshot and survives this cleanup.
-      inFlight.delete(MAIN)
+      if (current() && noticeRevisions.get(run.sessionId) === run.noticeRevision) {
+        await updateMainActivity($, run.sessionId, { model: run.actualModel ?? (run.model || run.stepModel), target: run.model, effort: run.activityEffort, tokens: run.output ?? 0, ...(run.duration ? { tokensPerSecond: (run.measuredOutput ?? 0) * 1000 / run.duration } : {}), running: false })
+      }
+      if (current()) turns.delete(e.turnId)
+      if (inFlight.get(MAIN) === run) inFlight.delete(MAIN)
+      await releaseWindow($, run).catch(() => undefined)
     }
   }
 }
@@ -420,6 +449,7 @@ export async function executionFetch($: Parameters<Hook<'http.fetch'>>[0], e: Pa
   const loop = compacting ? compactionLoop(header(e.init.headers, 'x-claude-code-agent-id'))
     : header(e.init.headers, 'x-claude-code-agent-id') || (header(e.init.headers, 'x-claude-code-agent-type') ? forkedLoop() : MAIN)
   let run = compacting ? compactions.get(loop) : loop ? inFlight.get(loop) : undefined
+  if (run?.retired) return { deny: 'The chat ended before this request could be sent.' }
   let body: Body
   try { body = JSON.parse(e.init.body) }
   catch { return run?.model ? fail($, run, 'preparation', 'The request body is invalid.') : next(e) }
@@ -499,58 +529,63 @@ export async function executionFetch($: Parameters<Hook<'http.fetch'>>[0], e: Pa
     return fail($, run, 'history', 'This conversation continuation is not supported.')
   }
   let whole: Body = { ...body, thread: undefined }
-  const restored = continued && run.workerReply?.length ? workerContinuation(run.lastRequest, run.workerReply, body) : undefined
-  if (restored) {
+  if (continued) {
+    const restored = await continuation($, run, loop, body, next.signal).catch(() => 'The conversation history could not be read.')
+    if (next.signal.aborted || run.retired) return { deny: 'Request cancelled.' }
+    if (typeof restored === 'string') return fail($, run, 'history', restored)
     whole = restored
-  } else if (continued) {
-    // The transcript API cannot read workers filed under a workflow.
-    if (run.workflow) return fail($, run, 'history', 'The workflow agent’s previous reply could not be matched to this request.')
-    const added = body.messages ?? []
-    const entry = history.get(historyKey(run, loop))
-    let before = entry?.request
-    if (!before) {
-      try { before = template(await $.store.get(templateKey(run, loop))) }
-      catch { /* Missing or unreadable templates cannot reconstruct a request. */ }
-      if (next.signal.aborted) return { deny: 'Request cancelled.' }
-    }
-    // With no cached system/tools we cannot safely invent a full payload.
-    // Stop before sending any inference request.
-    if (!before) return fail($, run, 'history', 'The conversation template is unavailable.')
-    try {
-      const transcript = await $.session.messages({ as: 'api', ...(loop !== MAIN ? { agentId: loop } : {}) })
-      const messages = Array.isArray(transcript) ? transcript : []
-      const lastAssistant = messages.findLastIndex(message => message.role === 'assistant')
-      const reply = messages[lastAssistant]
-      if (next.signal.aborted) return { deny: 'Request cancelled.' }
-      if (!reply) return fail($, run, 'history', run.workerReply?.length
-        ? 'The subagent’s previous reply could not be matched to this request.' : 'The previous assistant response is unavailable.')
-      const userUpdate = added.some(message => message.role === 'user') &&
-        added.every(message => message.role === 'user' || message.role === 'system')
-      if (userUpdate) {
-        if (!toolResultsMatch(reply, added)) {
-          return fail($, run, 'history', 'The tool results do not match the previous assistant response.')
-        }
-        // Keep the exact wire prefix when its reply still ends this conversation.
-        // Otherwise read the current branch up to that reply. In both cases the
-        // incoming messages supply the pending user input and inline system updates.
-        const previous = run.lastRequest ?? (await continuesRememberedReply($, entry) ? before : undefined)
-        const prefix = previous ?? { ...before, messages: messages.slice(0, lastAssistant) }
-        whole = wholeRequest(prefix, body, reply)
-      }
-      else if (added.length && JSON.stringify(messages.slice(-added.length)) === JSON.stringify(added)) {
-        whole = { ...before, ...body, system: before.system, tools: body.tools ?? before.tools, thread: undefined, messages }
-      }
-      else return fail($, run, 'history', 'This continuation cannot be reconstructed safely.')
-      if (run.sessionId !== await $.session.id()) return { deny: 'The chat changed before its continuation could be sent.' }
-    } catch (error) {
-      if (next.signal.aborted) return { deny: 'Request cancelled.' }
-      return fail($, run, 'history', 'The conversation history could not be read.')
+  }
+  return sendToOllama($, run, run.connection, whole, next, () => remember($, run, loop, whole))
+}
+
+async function continuation($: EngineInterface, run: Run, loop: string, body: Body, signal: AbortSignal): Promise<Body | string> {
+  const key = historyKey(run.sessionId, loop)
+  const entry = history.get(key)
+  const added = body.messages ?? []
+  const userUpdate = added.some(message => message.role === 'user') &&
+    added.every(message => message.role === 'user' || message.role === 'system')
+  const sameTurn = entry?.turnId !== undefined && entry.turnId === run.turnId
+  const current = loop === MAIN && userUpdate && await continuesRememberedReply($, entry)
+  // Main replies must still belong to this branch. Workers can keep running
+  // after the chat changes, and workflows have no readable transcript.
+  if (sameTurn && userUpdate && entry.request.messages?.length && entry.rows?.length && (run.worker || current)) {
+    const reply = matchingReply(entry.rows, added)
+    if (reply && run.worker) return wholeRequest(entry.request, body, reply)
+    if (reply && Array.isArray(reply.content) && reply.content.some(block => block.type === 'tool_use')) {
+      if (run.sessionId !== await $.session.id()) return 'The chat changed before its continuation could be sent.'
+      return wholeRequest(entry.request, body, reply)
     }
   }
-  return sendToOllama($, run, run.connection, whole, next, () => {
-    if (run.worker) run.workerReply = []
-    remember($, run, loop, whole)
-  })
+  if (run.workflow) return 'The workflow agent’s previous reply could not be matched to this request.'
+
+  const before: Body | undefined = entry?.request ?? await loadTemplate($, key).catch(() => undefined)
+  if (!before) return 'The conversation template is unavailable.'
+  if (signal.aborted || run.sessionId !== await $.session.id()) return 'The chat changed before its continuation could be sent.'
+
+  // Read just the reply when the prefix is still valid. The API may expand
+  // this range to a full tool exchange, or omit the reply if more rows arrived.
+  const keepPrefix = userUpdate && before.messages?.length && (current || sameTurn && (run.worker || !entry.replyUuid))
+  const source = { as: 'api' as const, ...(loop !== MAIN ? { agentId: loop } : {}) }
+  const tail = keepPrefix
+    ? await $.session.messages({ ...source, last: Math.min(4096, added.length + 1) }).catch(() => undefined)
+    : undefined
+  const transcript = Array.isArray(tail) && tail.some(row => row.role === 'assistant' && row.content !== undefined)
+    ? tail : await $.session.messages(source)
+  if (run.sessionId !== await $.session.id()) return 'The chat changed before its continuation could be sent.'
+  const messages = Array.isArray(transcript) ? transcript : []
+  const lastAssistant = messages.findLastIndex(message => message.role === 'assistant')
+  const reply = messages[lastAssistant]
+  if (!reply) return run.worker && entry?.rows?.length
+    ? 'The subagent’s previous reply could not be matched to this request.' : 'The previous assistant response is unavailable.'
+  if (userUpdate) {
+    if (!toolResultsMatch(reply, added)) return 'The tool results do not match the previous assistant response.'
+    const prefix = keepPrefix ? before : { ...before, messages: messages.slice(0, lastAssistant) }
+    return wholeRequest(prefix, body, reply)
+  }
+  if (added.length && JSON.stringify(messages.slice(-added.length)) === JSON.stringify(added)) {
+    return { ...before, ...body, system: before.system, tools: body.tools ?? before.tools, thread: undefined, messages }
+  }
+  return 'This continuation cannot be reconstructed safely.'
 }
 
 async function compactionFetch($: Parameters<Hook<'http.fetch'>>[0], run: Run | undefined, e: Parameters<Hook<'http.fetch'>>[1], next: Parameters<Hook<'http.fetch'>>[2], body: Body) {
@@ -586,7 +621,7 @@ async function sendToOllama($: Parameters<Hook<'http.fetch'>>[0], run: Run, conn
     return fail($, run, 'preparation', 'The model capabilities or request could not be prepared. Check the selected model.',
       error instanceof OllamaRequestError ? error.response : undefined)
   }
-  if (next.signal.aborted) return { deny: 'Request cancelled.' }
+  if (next.signal.aborted || run.retired) return { deny: 'Request cancelled.' }
   let response: Awaited<ReturnType<typeof next>>
   try {
     run.activityEffort = request.effectiveEffort

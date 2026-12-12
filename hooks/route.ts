@@ -74,11 +74,9 @@ type Body = {
 // A continuation usually omits the system prompt and tools. ToolSearch can
 // supply an updated tool list, which replaces the cached list. Ollama keeps
 // no thread, so rebuild the history with the reply and incoming messages.
-export function wholeRequest(before: Body, request: Body, reply: Message | undefined): Body {
-  const added = request.messages ?? []
-  const replied = reply !== undefined && added[0]?.role !== 'assistant' ? [reply] : []
-
-  return { ...request, system: before.system, tools: request.tools ?? before.tools, thread: undefined, messages: [...(before.messages ?? []), ...replied, ...added] }
+export function wholeRequest(before: Body, request: Body, reply: Message): Body {
+  return { ...request, system: before.system, tools: request.tools ?? before.tools, thread: undefined,
+    messages: [...(before.messages ?? []), reply, ...(request.messages ?? [])] }
 }
 
 export function toolResultsMatch(reply: Message, added: Message[]): boolean {
@@ -89,16 +87,12 @@ export function toolResultsMatch(reply: Message, added: Message[]): boolean {
   return calls.length === results.length && results.every(block => typeof block.tool_use_id === 'string' && pending.delete(block.tool_use_id))
 }
 
-// Agents can publish the assistant reply one row at a time. Pair its
-// tool calls with this continuation before attaching it to the saved request.
-export function workerContinuation(before: Body | undefined, rows: (Block[] | undefined)[], request: Body): Body | undefined {
-  const added = request.messages ?? []
-  if (!before?.messages?.length || rows.includes(undefined) || added[0]?.role !== 'user' ||
-      added.some(message => message.role !== 'user' && message.role !== 'system')) return undefined
-
+// Claude can publish a single reply in several rows. A partial reply or a
+// different set of tool calls cannot stand in for the host transcript.
+export function matchingReply(rows: (Block[] | undefined)[], added: Message[]): Message | undefined {
+  if (rows.includes(undefined) || added[0]?.role !== 'user') return undefined
   const reply = { role: 'assistant', content: rows.flatMap(row => row ?? []) }
-  if (!reply.content.length || !toolResultsMatch(reply, added)) return undefined
-  return wholeRequest(before, request, reply)
+  return reply.content.length && toolResultsMatch(reply, added) ? reply : undefined
 }
 
 export function toOllamaBody(body: Body, model: string, thinking?: Thinking): string {

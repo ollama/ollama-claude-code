@@ -8,7 +8,8 @@ import {
   preferenceOwner, preferenceRevision, preferencesForRender, readView, rememberClear, updateView,
 } from './runtime'
 import { modeLabels, renderUI } from './ui'
-import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, recordWorkerResponse } from './execution'
+import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, forgetChat, recordResponse } from './execution'
+import { flushTemplates, moveLegacyTemplates } from './templates'
 import { isCurrentMainSwitch, modelSwitched, refreshModelCatalog } from './models'
 import { refreshConfiguredWindow, resetWindows, saveModelWindow } from './window'
 import { composeRoutingContext, forgetRoutingContext, submitRoutingContext, refreshQueuedRoutingContext } from './context'
@@ -122,6 +123,8 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     if (await isLaunched($)) return next(e)
     await resetWindows($, true).catch(() => undefined)
+    // Shrink a store left large by earlier versions before startup reads it.
+    await moveLegacyTemplates($).catch(() => undefined)
     const started = await next(e)
     await resetActivity($, await $.session.id()).catch(() => undefined)
     await refreshAppearance($).catch(() => undefined)
@@ -177,9 +180,12 @@ export const register: Register = on => {
     stopPulse()
     invalidatePreferences()
     if (e.reason === 'clear') rememberClear(e.sessionId)
+    forgetChat(e.sessionId)
     forgetRoutingContext(e.sessionId)
     await resetWindows($).catch(() => undefined)
-    return next(e)
+    const ended = await next(e)
+    await flushTemplates()
+    return ended
   })
 
   on('command.run', async ($, e, next) => {
@@ -267,8 +273,7 @@ export const register: Register = on => {
     if (await isLaunched($)) return next(e)
     return refreshQueuedRoutingContext($, e, next)
   })
-  // Only records replies for workers this activation routed through Ollama.
-  on('session.append', { door: 'response' }, recordWorkerResponse)
+  on('session.append', { door: 'response' }, recordResponse)
 
   on('agent.spawn', async ($, e, next) => {
     if (await isLaunched($)) return next(e)

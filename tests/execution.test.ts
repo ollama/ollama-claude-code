@@ -1,8 +1,9 @@
 import { expect, test } from 'claude-code/testing'
 import type { EngineInterface, Hook, TurnUsage } from 'claude-code'
 import { savePreference, type Preferences } from '../hooks/settings'
-import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, recordWorkerResponse } from '../hooks/execution'
+import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, forgetChat, moveLegacyTemplates, recordResponse } from '../hooks/execution'
 import { readView, updateView } from '../hooks/runtime'
+import { flushTemplates, loadTemplate } from '../hooks/templates'
 import { readActivity, resetActivity } from '../hooks/activity'
 
 // Direct hook fixtures exercise the local routing decisions. They do not claim
@@ -19,6 +20,8 @@ function fixture(mode: Preferences['mode'] = 'full', reporting = false) {
   const stored = new Map<string, unknown>([[`preferences:${id}`, { version: 1, value: preferences }]])
   const states = new Map<string, { value: unknown; version: number }>()
   const logs: { text: string; to: string }[] = []
+  const files = new Map<string, string>()
+  const writes: string[] = []
   const store = {
     get: async (key: string) => stored.get(key),
     set: async (key: string, value: unknown) => { stored.set(key, value) },
@@ -29,6 +32,11 @@ function fixture(mode: Preferences['mode'] = 'full', reporting = false) {
     ui: { log: (text: string, options?: { to?: string }) => logs.push({ text, to: options?.to ?? 'transcript' }) },
     session: { id: async () => sessionId, model: async () => sessionModel, messages: async () => [{ role: 'user', content: 'hello' }, { role: 'assistant', content: [{ type: 'text', text: 'previous reply' }] }] },
     store,
+    fs: {
+      write: async (path: string, text: string) => { writes.push(path); files.set(path, text) },
+      read: async (path: string) => { const text = files.get(path); if (text === undefined) throw new Error(`ENOENT: ${path}`); return text },
+    },
+    process: { hookEnv: async () => ({ CLAUDE_PLUGIN_DATA: '/plugin-data' }) },
     env: { get: async () => undefined },
     settings: { read: async () => ({}) },
     state: {
@@ -60,7 +68,14 @@ function fixture(mode: Preferences['mode'] = 'full', reporting = false) {
     const stream = executionStep(engine, { turnId, index, model: nativeModel, messageCount: 1, ...(agentId ? { agentId } : {}) }, downstream as unknown as Parameters<Hook<'turn.step'>>[2])
     for await (const _chunk of stream) { /* drain */ }
   }
-  return { id, engine, preferences, store, stored, controller, sent, transport, request, step, logs, setSessionId: (value: string) => { sessionId = value }, setSessionModel: (value: string) => { sessionModel = value } }
+  // The template file this chat loop's index entry names, parsed.
+  function savedTemplate(loop = 'main'): Record<string, unknown> | undefined {
+    const index = (stored.get('request-template-index-v1') ?? []) as { key: string; slot: number }[]
+    const slot = index.find(entry => entry.key === JSON.stringify([sessionId, loop]))?.slot
+    const text = slot === undefined ? undefined : files.get(`/plugin-data/request-templates/${slot}.json`)
+    return text === undefined ? undefined : JSON.parse(text)
+  }
+  return { id, engine, preferences, store, stored, files, writes, savedTemplate, controller, sent, transport, request, step, logs, setSessionId: (value: string) => { sessionId = value }, setSessionModel: (value: string) => { sessionModel = value } }
 }
 
 test('Ollama totals combine completed main and subagent requests, include cached input, and exclude native fallback', async () => {
@@ -352,6 +367,47 @@ test('a live worker whose turn failed starts its next turn with current settings
   expect(f.sent.map(request => JSON.parse(String(request.init?.body)).model)).toEqual(['ollama-model', 'replacement-model'])
 })
 
+test('a late worker completion cannot end a replacement turn or delete its template', async () => {
+  for (const duringCallback of [false, true]) {
+    const f = fixture('subagent', true)
+    const agentId = `${f.id}-worker`
+    const old = `${f.id}-failed`
+    const replacement = `${f.id}-next`
+    const failed = Object.assign(async () => ({ value: { ...ok.value, status: 503, ok: false } }),
+      { signal: f.controller.signal, origin: { plugin: 'engine', tier: 'core' } }) as unknown as FetchNext
+    await f.step(old, 'claude-native', async model => {
+      expect((await executionFetch(f.engine, f.request(model, agentId), failed)).deny).toContain('HTTP 503')
+    }, agentId)
+    f.stored.set(`preferences:${f.id}`, { version: 1, value: { ...f.preferences, model: 'replacement' } })
+    const finish = (turnId: string, action?: () => Promise<void>) => executionComplete(f.engine,
+      { turnId, agentId, answer: 'done', durationMs: 1, isAborted: false, reason: 'answer' },
+      (async () => { await action?.(); return { text: 'done' } }) as unknown as Parameters<Hook<'turn.complete'>>[2])
+    const send = () => f.step(replacement, 'claude-native', async model => {
+      if (!duringCallback) await finish(old)
+      await executionFetch(f.engine, f.request(model, agentId), f.transport)
+    }, agentId)
+    if (duringCallback) await finish(old, send)
+    else await send()
+    await flushTemplates()
+    expect(JSON.parse(String(f.sent[0]?.init?.body)).model).toBe('replacement')
+    expect(f.savedTemplate(agentId)).toBeDefined()
+    expect((await readActivity(f.engine)).subagents[0]?.running).toBe(true)
+    await finish(replacement)
+    await flushTemplates()
+    expect(f.savedTemplate(agentId)).toBeUndefined()
+  }
+})
+
+test('a late completion from a different main turn cannot unroute an active step', async () => {
+  const f = fixture()
+  await f.step(f.id, 'claude-native', async model => {
+    await executionComplete(f.engine, { turnId: 'unknown', answer: '', durationMs: 1, isAborted: true, reason: 'aborted' },
+      (async () => ({})) as unknown as Parameters<Hook<'turn.complete'>>[2])
+    await executionFetch(f.engine, f.request(model), f.transport)
+  })
+  expect(f.sent[0]?.url).toBe('http://127.0.0.1:11434/v1/messages')
+})
+
 test('Off and Subagents preserve native model changes within the main turn', async () => {
   for (const enabled of [false, true]) {
     const f = fixture('subagent')
@@ -491,6 +547,12 @@ test('preferences are captured for the turn and a new native model is captured n
   expect(f.sent.map(request => JSON.parse(String(request.init?.body)).model)).toEqual(['ollama-model', 'ollama-model', 'different-model'])
 })
 
+type Append = Hook<'session.append'>
+async function appendReply(f: ReturnType<typeof fixture>, uuid: string, content: Parameters<Append>[1]['message']['content'], agentId?: string) {
+  const event = { agentId, door: 'response', uuid, message: { type: 'assistant', role: 'assistant', content } } as Parameters<Append>[1]
+  await recordResponse(f.engine, event, (async () => ({ uuid, message: event.message })) as unknown as Parameters<Append>[2])
+}
+
 test('ordinary and workflow workers continue from their own replies when the transcript is empty', async () => {
   const f = fixture('subagent', true)
   f.engine.session.messages = async () => []
@@ -502,12 +564,8 @@ test('ordinary and workflow workers continue from their own replies when the tra
       (async () => ({ agentId, model: 'claude-native' })) as unknown as Parameters<Hook<'agent.spawn'>>[2])
     await f.step(agentId, 'claude-native', async model => { await executionFetch(f.engine, f.request(model, agentId), f.transport) }, agentId)
 
-    type Append = Hook<'session.append'>
     let rowIndex = 0
-    const append = async (content: Parameters<Append>[1]['message']['content']) => {
-      const event = { agentId, door: 'response', uuid: `${agentId}-${++rowIndex}`, message: { type: 'assistant', role: 'assistant', content } } as Parameters<Append>[1]
-      await recordWorkerResponse(f.engine, event, (async () => ({ uuid: event.uuid, message: event.message })) as unknown as Parameters<Append>[2])
-    }
+    const append = (content: Parameters<Append>[1]['message']['content']) => appendReply(f, `${agentId}-${++rowIndex}`, content, agentId)
     const continued = (model: string, messages: unknown[]) => {
       const request = f.request(model, agentId)
       return executionFetch(f.engine, { ...request, init: { ...request.init, body: JSON.stringify({ model, thread: { type: 'continue' }, messages }) } }, f.transport)
@@ -575,6 +633,70 @@ test('thread continuation without a saved beginning stops before sending', async
     await executionFetch(f.engine, { ...request, init: { ...request.init, body: JSON.stringify(body) } }, f.transport)
   }, agentId)
   expect(f.sent.length).toBe(0)
+})
+
+test('a main tool loop reuses only a complete matching reply on the current branch', async () => {
+  for (const branch of ['live', 'rewind', 'advanced', 'compacted', 'wrong call'] as const) {
+    const f = fixture()
+    const thinking = { type: 'thinking', thinking: 'check the file' }
+    const call = { type: 'tool_use', name: 'Read', input: {}, id: 'read-1' }
+    const result = { role: 'user', content: [{ type: 'tool_result', tool_use_id: call.id, content: 'file' }] }
+    const update = { role: 'system', content: 'inline reminder' }
+    const original = { role: 'user', content: 'hello' }
+    const replacement = { role: 'user', content: 'new prefix' }
+    const hostReply = { role: 'assistant', content: [call] }
+    const reads: object[] = []
+    f.engine.session.messages = (async (args: { after?: string }) => {
+      reads.push(args)
+      if (args.after) {
+        if (branch === 'rewind') return { deny: 'missing row' }
+        if (branch === 'advanced') return [hostReply, result]
+        return [result]
+      }
+      return [replacement, hostReply, result]
+    }) as unknown as typeof f.engine.session.messages
+    await f.step(f.id, 'claude-native', async model => { await executionFetch(f.engine, f.request(model), f.transport) })
+    await appendReply(f, 'thinking', [thinking])
+    await appendReply(f, 'tool', [branch === 'wrong call' ? { ...call, id: 'other' } : call])
+    if (branch === 'compacted') await compact(f, { trigger: 'auto' }, async () => ok)
+    await f.step(f.id, 'claude-native', async model => {
+      const request = f.request(model)
+      const body = JSON.stringify({ model, thread: { type: 'continue' }, messages: [result, update] })
+      expect(await executionFetch(f.engine, { ...request, init: { ...request.init, body } }, f.transport)).toBe(ok)
+    }, undefined, 1)
+    const sent = JSON.parse(String(f.sent[1]?.init?.body))
+    if (branch === 'live') {
+      expect(reads).toEqual([{ after: 'tool' }])
+      expect(sent.messages).toEqual([original, { role: 'assistant', content: [thinking, call] }, result, update])
+    } else if (branch === 'wrong call') {
+      expect(reads).toEqual([{ after: 'tool' }, { as: 'api', last: 3 }])
+      expect(sent.messages).toEqual([original, hostReply, result, update])
+    } else {
+      expect(reads.at(-1)).toEqual({ as: 'api' })
+      expect(sent.messages).toEqual([replacement, hostReply, result, update])
+    }
+  }
+})
+
+test('a continuation reads the recent reply and falls back if the host only returns user input', async () => {
+  for (const missing of [false, true]) {
+    const f = fixture()
+    const reads: object[] = []
+    const reply = { role: 'assistant', content: 'previous reply' }
+    const user = { role: 'user', content: 'next' }
+    f.engine.session.messages = (async (args: { last?: number }) => {
+      reads.push(args)
+      return missing && args.last ? [user] : [reply, user]
+    }) as unknown as typeof f.engine.session.messages
+    await f.step(f.id, 'claude-native', async model => { await executionFetch(f.engine, f.request(model), f.transport) })
+    await f.step(f.id, 'claude-native', async model => {
+      const request = f.request(model)
+      const body = JSON.stringify({ model, thread: { type: 'continue' }, messages: [user] })
+      expect(await executionFetch(f.engine, { ...request, init: { ...request.init, body } }, f.transport)).toBe(ok)
+    }, undefined, 1)
+    expect(reads).toEqual([{ as: 'api', last: 2 }, ...(missing ? [{ as: 'api' }] : [])])
+    expect(JSON.parse(String(f.sent[1]?.init?.body)).messages).toEqual([{ role: 'user', content: 'hello' }, reply, user])
+  }
 })
 
 test('continued requests include the prior prompt and native assistant tool reply', async () => {
@@ -772,7 +894,8 @@ test('tool search updates the forwarded and cached tool definitions during conti
     expect(f.sent.at(-1)?.url).toBe('http://127.0.0.1:11434/v1/messages')
     expect(sent.tools).toEqual(loaded)
     expect(sent.messages.at(-1)).toEqual(delta[0])
-    expect((f.stored.get(key) as { tools: unknown }).tools).toEqual(loaded)
+    await flushTemplates()
+    expect(f.savedTemplate()?.tools).toEqual(loaded)
 
     await f.step(f.id, 'claude-original', async model => {
       const request = f.request(model)
@@ -790,8 +913,10 @@ test('native full requests seed only system and tools for a later Ollama run', a
     body.thread = { type: 'create' }
     await executionFetch(f.engine, { ...request, init: { ...request.init, body: JSON.stringify(body) } }, f.transport)
   })
-  const saved = f.stored.get(`request-template-v1:${JSON.stringify([f.id, 'main'])}`) as Record<string, unknown>
-  expect(Object.keys(saved).sort()).toEqual(['system', 'tools', 'version'])
+  await flushTemplates()
+  const saved = f.savedTemplate() as Record<string, unknown>
+  expect(Object.keys(saved).sort()).toEqual(['key', 'system', 'tools', 'version'])
+  expect([...f.stored.keys()].some(key => key.startsWith('request-template-v1:'))).toBe(false)
   expect(saved.messages).toBe(undefined)
   expect(saved.headers).toBe(undefined)
   f.stored.set(`preferences:${f.id}`, { version: 1, value: { ...f.preferences, mode: 'full' } })
@@ -827,6 +952,7 @@ test('a failed Ollama request does not seed a successful template', async () => 
   }, { signal: f.controller.signal, origin: { plugin: 'engine', tier: 'core' } }) as unknown as FetchNext
   await f.step(f.id, 'claude-original', async model => { await executionFetch(f.engine, f.request(model), next) })
   expect(f.stored.get(`request-template-v1:${JSON.stringify([f.id, 'main'])}`)).toBe(undefined)
+  expect(f.savedTemplate()).toBe(undefined)
   expect(f.sent.length).toBe(1)
 })
 
@@ -844,6 +970,211 @@ test('reload cache accepts realistic Desktop templates and bounds their UTF-8 by
   }
 })
 
+
+test('templates are kept in slot files, out of the store, and an unchanged one is written once', async () => {
+  const f = fixture()
+  for (const index of [0, 1, 2]) {
+    await f.step(f.id, 'claude-original', async model => { await executionFetch(f.engine, f.request(model), f.transport) }, undefined, index)
+    await executionComplete(f.engine, { turnId: f.id, answer: 'done', durationMs: 1, isAborted: false, reason: 'answer' },
+      (async () => ({ text: 'done' })) as unknown as Parameters<Hook<'turn.complete'>>[2])
+  }
+  await flushTemplates()
+  expect(f.writes).toEqual(['/plugin-data/request-templates/0.json'])
+  expect(f.savedTemplate()?.tools).toEqual([{ type: 'custom', name: 'Read', input_schema: {} }])
+  expect([...f.stored.keys()].filter(key => key.startsWith('request-template'))).toEqual(['request-template-index-v1'])
+})
+
+test('templates from the store move to slot files and still restore a reloaded chat', async () => {
+  const f = fixture()
+  const system = [{ type: 'text', text: 'original system' }]
+  const tools = [{ type: 'custom', name: 'Read', input_schema: {} }]
+  const legacy = `request-template-v1:${JSON.stringify([f.id, 'main'])}`
+  f.stored.set(legacy, { version: 1, system, tools })
+  f.stored.set('request-template-v1:["broken","main"]', { version: 1, system, messages: [] })
+  await moveLegacyTemplates(f.engine)
+  expect([...f.stored.keys()].some(key => key.startsWith('request-template-v1:'))).toBe(false)
+  expect(f.savedTemplate()).toEqual({ version: 1, system, tools, key: JSON.stringify([f.id, 'main']) })
+  await f.step(f.id, 'claude-original', async model => {
+    const request = f.request(model)
+    await executionFetch(f.engine, { ...request, init: { ...request.init, body: JSON.stringify({ model, thread: { type: 'continue' }, messages: [{ role: 'user', content: 'next' }] }) } }, f.transport)
+  })
+  expect(f.sent).toHaveLength(1)
+  expect(JSON.parse(String(f.sent[0]?.init?.body)).system).toEqual(system)
+})
+
+test('an ended chat drops its request from memory and continues from its saved template', async () => {
+  const f = fixture()
+  let reads = 0
+  const read = f.engine.fs.read
+  Object.assign(f.engine.fs, { read: async (...args: Parameters<typeof read>) => { reads++; return read(...args) } })
+  const continuation = async (turn: string) => f.step(turn, 'claude-original', async model => {
+    const request = f.request(model)
+    await executionFetch(f.engine, { ...request, init: { ...request.init, body: JSON.stringify({ model, thread: { type: 'continue' }, messages: [{ role: 'user', content: 'next' }] }) } }, f.transport)
+  })
+  await f.step(f.id, 'claude-original', async model => { await executionFetch(f.engine, f.request(model), f.transport) })
+  await continuation(`${f.id}-held`)
+  expect(reads).toBe(0)
+  forgetChat(f.id)
+  await continuation(`${f.id}-ended`)
+  expect(reads).toBe(1)
+  expect(f.sent.map(request => request.url)).toEqual(Array(3).fill('http://127.0.0.1:11434/v1/messages'))
+  expect(JSON.parse(String(f.sent[2]?.init?.body)).system).toEqual(JSON.parse(String(f.sent[0]?.init?.body)).system)
+})
+
+test('ending a chat retires uncompleted main turns but keeps an active worker pinned', async () => {
+  const f = fixture()
+  const worker = `${f.id}-worker`
+  const send = (turn: string, agent?: string) => f.step(turn, 'claude-native', async model => {
+    await executionFetch(f.engine, f.request(model, agent), f.transport)
+  }, agent)
+  await send(f.id)
+  await send(worker, worker)
+  forgetChat(f.id) // The host never delivered turn.complete.
+  f.stored.set(`preferences:${f.id}`, { version: 1, value: { ...f.preferences, model: 'after-resume' } })
+  await send(f.id)
+  await send(worker, worker)
+  expect(f.sent.map(request => JSON.parse(String(request.init?.body)).model))
+    .toEqual(['ollama-model', 'ollama-model', 'after-resume', 'ollama-model'])
+  await executionComplete(f.engine, { agentId: worker, turnId: worker, answer: 'done', durationMs: 1, isAborted: false, reason: 'answer' },
+    (async () => ({ text: 'done' })) as unknown as Parameters<Hook<'turn.complete'>>[2])
+  forgetChat(f.id)
+})
+
+test('a late response cannot repopulate history after session end', async () => {
+  const f = fixture()
+  const late = Object.assign(async () => { forgetChat(f.id); return ok },
+    { signal: f.controller.signal, origin: { plugin: 'engine', tier: 'core' } }) as unknown as FetchNext
+  await f.step(f.id, 'claude-native', async model => { await executionFetch(f.engine, f.request(model), late) })
+  await flushTemplates()
+  expect(f.savedTemplate()).toBeUndefined()
+  await f.step(`${f.id}-resume`, 'claude-native', async model => {
+    const request = f.request(model)
+    const body = { model, thread: { type: 'continue' }, messages: [{ role: 'user', content: 'next' }] }
+    const result = await executionFetch(f.engine, { ...request, init: { ...request.init, body: JSON.stringify(body) } }, f.transport)
+    expect(result.deny).toContain('template is unavailable')
+  })
+  expect(f.sent).toHaveLength(0)
+})
+
+test('resume never uses older tools when the new template cannot be saved', async () => {
+  for (const failure of ['too large', 'write refused', 'legacy']) {
+    const f = fixture()
+    const key = JSON.stringify([f.id, 'main'])
+    if (failure === 'legacy') {
+      f.stored.set(`request-template-v1:${key}`, { version: 1, system: 'old', tools: [] })
+    } else {
+      await f.step(f.id, 'claude-native', async model => { await executionFetch(f.engine, f.request(model), f.transport) })
+      await flushTemplates()
+      expect(f.savedTemplate()).toBeDefined()
+    }
+    if (failure === 'write refused') f.engine.fs.write = async () => { throw new Error('Read only') }
+    await f.step(`${f.id}-change`, 'claude-native', async model => {
+      const request = f.request(model)
+      const body = { model, thread: { type: 'create' }, tools: [{ name: 'NewTool', input_schema: {} }],
+        system: failure === 'write refused' ? 'new' : '€'.repeat(90_000), messages: [{ role: 'user', content: 'go' }] }
+      const result = await executionFetch(f.engine, { ...request, init: { ...request.init, body: JSON.stringify(body) } }, f.transport)
+      expect(result.deny).toBeUndefined()
+    })
+    forgetChat(f.id)
+    const count = f.sent.length
+    await f.step(`${f.id}-resume`, 'claude-native', async model => {
+      const request = f.request(model)
+      const body = { model, thread: { type: 'continue' }, messages: [{ role: 'user', content: 'next' }] }
+      const result = await executionFetch(f.engine, { ...request, init: { ...request.init, body: JSON.stringify(body) } }, f.transport)
+      expect(result.deny).toContain('template is unavailable')
+    })
+    expect(f.sent).toHaveLength(count)
+    expect(f.savedTemplate()).toBeUndefined()
+    expect(f.stored.has(`request-template-v1:${key}`)).toBe(false)
+  }
+})
+
+test('an identical request restores its template after another process takes the slot', async () => {
+  const f = fixture()
+  const save = async (turn: string) => {
+    await f.step(turn, 'claude-native', async model => { await executionFetch(f.engine, f.request(model), f.transport) })
+    await flushTemplates()
+  }
+  await save(f.id)
+  const original = f.savedTemplate()
+  expect(original).toBeDefined()
+  const key = JSON.stringify(['other', 'main'])
+  f.stored.set('request-template-index-v1', [{ key, slot: 0 }])
+  const path = '/plugin-data/request-templates/0.json'
+  const other = JSON.stringify({ key, version: 1, system: 'other' })
+  f.files.set(path, other)
+  await save(`${f.id}-next`)
+  expect(f.savedTemplate()).toEqual(original)
+  expect(f.files.get(path)).toBe(other)
+})
+
+test('a slot with stale contents for the same chat cannot supply its replacement tools', async () => {
+  const f = fixture()
+  await f.step(f.id, 'claude-native', async model => { await executionFetch(f.engine, f.request(model), f.transport) })
+  await flushTemplates()
+  const saved = f.savedTemplate()!
+  expect(saved.tools).toBeDefined()
+  f.files.set(f.writes[0]!, JSON.stringify({ ...saved, tools: [] }))
+  expect(await loadTemplate(f.engine, JSON.stringify([f.id, 'main']))).toBeUndefined()
+})
+
+test('a slot another chat has since claimed is not read as this chat template', async () => {
+  const f = fixture()
+  f.stored.set('request-template-index-v1', [{ key: JSON.stringify([f.id, 'main']), slot: 3 }])
+  f.files.set('/plugin-data/request-templates/3.json', JSON.stringify({ version: 1, system: 'other chat', tools: [], key: JSON.stringify(['other', 'main']) }))
+  await f.step(f.id, 'claude-original', async model => {
+    const request = f.request(model)
+    await executionFetch(f.engine, { ...request, init: { ...request.init, body: JSON.stringify({ model, thread: { type: 'continue' }, messages: [{ role: 'user', content: 'next' }] }) } }, f.transport)
+  })
+  expect(f.sent).toHaveLength(0)
+})
+
+test('overlapping workers cannot evict the main template needed after a reload', async () => {
+  const f = fixture()
+  const finish = (turnId: string, agentId?: string) => executionComplete(f.engine,
+    { turnId, agentId, answer: 'done', durationMs: 1, isAborted: false, reason: 'answer' },
+    (async () => ({ text: 'done' })) as unknown as Parameters<Hook<'turn.complete'>>[2])
+  await f.step(f.id, 'claude-native', async model => { await executionFetch(f.engine, f.request(model), f.transport) })
+  await finish(f.id)
+  const workers = Array.from({ length: 12 }, (_, n) => `${f.id}-worker-${n}`)
+  await Promise.all(workers.map(id => f.step(id, 'claude-native', async model => {
+    expect(await executionFetch(f.engine, f.request(model, id), f.transport)).toBe(ok)
+  }, id)))
+  await flushTemplates()
+  expect(f.files.size).toBe(8)
+  await Promise.all(workers.map(id => finish(id, id)))
+  await flushTemplates()
+  forgetChat(f.id)
+  await f.step(`${f.id}-resume`, 'claude-native', async model => {
+    const request = f.request(model)
+    const body = JSON.stringify({ model, thread: { type: 'continue' }, messages: [{ role: 'user', content: 'next' }] })
+    expect(await executionFetch(f.engine, { ...request, init: { ...request.init, body } }, f.transport)).toBe(ok)
+  })
+  expect(JSON.parse(String(f.sent.at(-1)?.init?.body)).tools).toEqual(JSON.parse(String(f.sent[0]?.init?.body)).tools)
+})
+
+test('templates reuse eight slots and replace the least recently saved chat', async () => {
+  const f = fixture()
+  for (let chat = 0; chat < 9; chat++) {
+    f.setSessionId(`${f.id}-chat-${chat}`)
+    f.stored.set(`preferences:${f.id}-chat-${chat}`, { version: 1, value: f.preferences })
+    await f.step(`${f.id}-turn-${chat}`, 'claude-original', async model => { await executionFetch(f.engine, f.request(model), f.transport) })
+  }
+  await flushTemplates()
+  const index = f.stored.get('request-template-index-v1') as { key: string; slot: number }[]
+  expect(index).toHaveLength(8)
+  expect(index.some(entry => entry.key === JSON.stringify([`${f.id}-chat-0`, 'main']))).toBe(false)
+  expect(index.at(-1)).toMatchObject({ key: JSON.stringify([`${f.id}-chat-8`, 'main']), slot: 0 })
+  expect(new Set(index.map(entry => entry.slot)).size).toBe(8)
+  expect(f.files.size).toBe(8)
+  const worker = `${f.id}-worker`
+  await f.step(worker, 'claude-original', async model => {
+    expect(await executionFetch(f.engine, f.request(model, worker), f.transport)).toBe(ok)
+  }, worker)
+  await flushTemplates()
+  expect(f.stored.get('request-template-index-v1')).toEqual(index)
+  expect(f.writes).toHaveLength(9)
+})
 
 test('continued native user delta replaces a normalized pending tail without duplicating it', async () => {
   const f = fixture()
@@ -1108,6 +1439,15 @@ test('a failed Ollama call does not forward a literal default alias in a native 
   const auxiliary = await executionFetch(f.engine, { ...request, init: { ...request.init, headers: { ...request.init?.headers, 'anthropic-beta': 'auto-mode-classifier-2026' } } }, next)
   expect(auxiliary.deny?.includes('/model') === true).toBe(true)
   expect(f.sent.length).toBe(1)
+})
+
+test('a native conversation request that still names the default alias is refused', async () => {
+  const f = fixture()
+  f.stored.set(`preferences:${f.id}`, { version: 1, value: { ...f.preferences, enabled: false } })
+  await f.step(f.id, 'default', async model => {
+    expect((await executionFetch(f.engine, f.request(model), f.transport)).deny).toContain('Choose a Claude model with /model')
+  })
+  expect(f.sent).toEqual([])
 })
 
 test('the host resolves the default without the mod writing a model preference', async () => {
