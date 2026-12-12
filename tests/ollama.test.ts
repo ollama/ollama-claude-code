@@ -87,30 +87,30 @@ test('Ollama owns the implicit thinking default and only supported overrides go 
   }
 })
 
-test('discovery merges cloud models with local models and preserves catalog entries when metadata is unavailable', async () => {
+test('the picker filters advertised capabilities and merges local and cloud lists without probing individual models', async () => {
   const requests: Sent[] = []
   const engine = { http: { fetch: async (url: string, init?: HttpInit) => {
     requests.push({ url, init })
     if (url === CLOUD_CATALOG) return { ok: true, text: JSON.stringify({ models: [
-      { name: 'glm', capabilities: ['tools'] },
+      { name: 'glm', capabilities: ['tools'], details: { context_length: 32768 } },
       { name: 'gemma:31b', capabilities: ['tools'] },
       { name: 'embed', capabilities: ['embedding'] },
       { name: 'decision', capabilities: ['tools', 'decision'] },
     ] }) }
-    if (url.endsWith('/api/tags')) return { ok: true, text: JSON.stringify({ models: [{ name: 'local' }, { name: 'glm:cloud' }, { name: 'local-decision' }] }) }
-    const model = JSON.parse(String(init?.body)).model
-    if (model === 'gemma:31b-cloud') return { ok: false, text: '' }
-    if (model === 'local-decision') return { ok: true, text: JSON.stringify({ capabilities: ['tools', 'decision'] }) }
-    return { ok: true, text: JSON.stringify({ capabilities: ['tools'], thinking: { values: ['high'] }, model_info: { 'test.context_length': 32768 } }) }
+    if (url.endsWith('/api/tags')) return { ok: true, text: JSON.stringify({ models: [
+      { name: 'local' }, { name: 'glm:cloud' }, { name: 'local-decision', capabilities: ['tools', 'decision'] },
+      { name: 'embedding', capabilities: ['embedding'] },
+    ] }) }
+    throw new Error('Only tags are needed for the picker')
   } } } as unknown as EngineInterface
   const { models, complete, connected } = await discoverModels(engine, { base: 'http://localhost:11434', key: '' })
   expect(complete).toBe(true)
   expect(connected).toBe(true)
   expect(models.map(model => model.name)).toEqual(['gemma:31b-cloud', 'glm:cloud', 'local'])
-  expect(models[1]?.efforts).toEqual(['high'])
+  expect(models[1]).toMatchObject({ efforts: [], contextLength: 32768, isCloud: true })
   expect(models[0]?.isCloud).toBe(true)
   expect(requests.find(request => request.url === CLOUD_CATALOG)?.init).toBeUndefined()
-  expect(requests.filter(request => request.init?.body === JSON.stringify({ model: 'glm:cloud' })).length).toBe(1)
+  expect(requests.map(request => request.url).sort()).toEqual(['http://localhost:11434/api/tags', CLOUD_CATALOG])
 })
 
 test('an unavailable cloud catalog leaves local discovery usable', async () => {

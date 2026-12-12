@@ -20,7 +20,6 @@ function setup(on: On, initialState = initial, entrypoint?: string) {
   let sessionId = 'ui-test'
   let connectionRead: (() => Promise<unknown>) | undefined
   let failedStoreKey = ''
-  let desktopContext = ''
   const values = new Map<string, unknown>([['preferences:ui-test', { version: 1, value: state.preferences }], ['connection-v1', state.endpoint]])
   values.set(`model-discovery-v1:${encodeURIComponent(state.endpoint)}`, state.models.filter(model => !model.isDecision))
   if (state.modelWindow?.override) values.set(`context-override-v1:${encodeURIComponent(JSON.stringify([state.endpoint, state.modelWindow.model]))}`, state.modelWindow.override)
@@ -32,8 +31,7 @@ function setup(on: On, initialState = initial, entrypoint?: string) {
   on('http.fetch', ($, e, next) => fetch($, e, next))
   on('process.run', (_, e) => {
     processes.push(e)
-    const stdout = e.argv[1]?.endsWith('/desktop-context.mjs') ? desktopContext : ''
-    return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   on('session.id', () => ({ value: sessionId }))
   on('env.get', (_, e) => ({ value: e.name === 'CLAUDE_CODE_ENTRYPOINT' ? entrypoint : undefined }))
@@ -60,7 +58,6 @@ function setup(on: On, initialState = initial, entrypoint?: string) {
   })
   return {
     writes, reads, values, clock, processes,
-    desktopContext: (size: number) => { desktopContext = String(size) },
     http: (handler: Hook<'http.fetch'>) => { fetch = handler },
     session: (id: string) => { sessionId = id },
     connection: (read: () => Promise<unknown>) => { connectionRead = read },
@@ -155,6 +152,177 @@ test('only the Ollama picker refreshes discovery and it leaves native settings a
   expect(f.processes).toEqual([])
   expect(f.writes).not.toContain('model-catalog-v1')
   expect(f.values.has('preference-defaults-v1')).toBe(false)
+  await ui.unmount()
+})
+
+test('selecting a local tag checks it once, rejects incompatible models and keeps effort choices across picker refreshes', async ($, on) => {
+  const endpoint = 'http://check-selection:11434'
+  const f = setup(on, { ...initial, endpoint, models: [] })
+  const checked: string[] = []
+  f.http((_, e) => {
+    let response: unknown = { models: [] }
+    if (e.url === endpoint + '/api/tags') response = { models: [{ name: 'first' }, { name: 'second' }, { name: 'incompatible' }] }
+    if (e.url === endpoint + '/api/show') {
+      const { model } = JSON.parse(String(e.init?.body))
+      checked.push(model)
+      response = model === 'incompatible' ? { capabilities: ['tools', 'decision'] }
+        : { capabilities: ['tools'], thinking: { values: ['low', 'high'] } }
+    }
+    return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify(response) } }
+  })
+  on('classic.SessionStart', () => ({}))
+  await $.classic.SessionStart({ source: 'startup', session_id: 'ui-test' })
+  const ui = await $.ui.mount({ plugin: 'ollama', surface: 'desktop', component: 'AbovePrompt', requestId: 'check-selection', props })
+  await ui.press({ key: 'settings' })
+  const open = async () => {
+    await ui.press({ key: 'model' })
+    await f.clock.settle()
+  }
+  await open()
+  expect(checked).toEqual(['first'])
+  await ui.press({ key: 'model-option-incompatible' })
+  expect(f.state().notice).toContain('supports tools')
+  expect(f.state().preferences.model).toBe('first')
+  expect(f.values.has('preferences:ui-test:model')).toBe(false)
+  expect(f.values.has('preference-defaults-v1')).toBe(false)
+  expect((await ui.find({ key: 'effort' }))?.props.value).toBe('high')
+  await open()
+  await ui.press({ key: 'model-option-second' })
+  await f.clock.settle()
+  expect(f.state().preferences.model).toBe('second')
+  expect(f.state().notice).toBe('')
+  expect((await ui.find({ key: 'effort' }))?.props.value).toBe('high')
+  await f.clock.advance(300000)
+  await open()
+  await ui.press({ key: 'model' })
+  expect((await ui.find({ key: 'effort' }))?.props.value).toBe('high')
+  expect(checked).toEqual(['first', 'incompatible', 'second'])
+  await ui.unmount()
+})
+
+test('a slow model check cannot replace a newer selection or its defaults', async ($, on) => {
+  const f = setup(on, { ...initial, endpoint: 'http://selection-order:11434' })
+  let release!: () => void
+  let notify!: () => void
+  const waiting = new Promise<void>(resolve => { notify = resolve })
+  const pending = new Promise<void>(resolve => { release = resolve })
+  f.http(async (_, e) => {
+    if (e.url.endsWith('/api/show') && JSON.parse(String(e.init?.body)).model === 'slow') {
+      notify()
+      await pending
+    }
+    return { value: { status: 200, ok: true, headers: {}, text: '{"capabilities":["tools"],"models":[]}' } }
+  })
+  const choose = (name: string) => $.command.run({ command: 'ollama', args: `model ${name}` } as Parameters<typeof $.command.run>[0])
+  const older = choose('slow')
+  await waiting
+  await choose('newer')
+  release()
+  await older
+  await f.clock.settle()
+  expect(f.state().preferences.model).toBe('newer')
+  expect(f.values.get('preferences:ui-test:model')).toEqual({ version: 1, value: 'newer' })
+  expect(f.values.get('preference-defaults-v1')).toMatchObject({ value: { full: 'newer', subagent: 'newer' } })
+})
+
+test('Off makes no startup or native picker requests and still discovers models on demand', async ($, on) => {
+  const endpoint = 'http://off-startup:11434'
+  const f = setup(on, { ...initial, endpoint, models: [], preferences: { ...initial.preferences, enabled: false } })
+  const requests: string[] = []
+  f.http((_, e) => {
+    requests.push(e.url)
+    const text = JSON.stringify({ models: [{ name: 'found', capabilities: ['tools'] }], capabilities: ['tools'] })
+    return { value: { status: 200, ok: true, headers: {}, text } }
+  })
+  on('classic.SessionStart', () => ({}))
+  on('command.run', { command: 'model' }, () => ({ text: '' }))
+  await $.classic.SessionStart({ source: 'startup', session_id: 'ui-test' })
+  const args = { origin: { kind: 'composer' }, args: '' } as Parameters<typeof $.command.run>[0]
+  await $.command.run({ ...args, command: 'model' })
+  await $.command.run({ ...args, command: 'ollama', args: 'model first' })
+  await f.clock.settle()
+  expect(requests).toEqual([])
+  await $.command.run({ ...args, command: 'ollama', args: 'model' })
+  await f.clock.settle()
+  expect(requests).toContain(`${endpoint}/api/tags`)
+  expect(f.state().models.map(model => model.name)).toContain('found')
+  expect(f.state().preferences.enabled).toBe(false)
+})
+
+test('startup reads saved choices and checks only the selected local model and allocation', async ($, on) => {
+  const endpoint = 'http://reused-discovery:11434'
+  const f = setup(on, { ...initial, endpoint })
+  const requests: string[] = []
+  f.http((_, e) => { requests.push(e.url); return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ models: [], capabilities: ['tools'] }) } } })
+  await f.clock.advance(600000)
+  f.values.set(`model-discovery-v2:${encodeURIComponent(endpoint)}`, {
+    at: f.clock.now() - 60000, models: initial.models.slice(0, 2), complete: true,
+  })
+  f.session('reused-discovery-session')
+  f.values.set('preferences:reused-discovery-session', { version: 1, value: initial.preferences })
+  on('classic.SessionStart', () => ({}))
+  on('settings.read', () => ({ value: {} }))
+  on('config.set', (_, e) => ({ value: e.value }))
+  await $.classic.SessionStart({ source: 'startup', session_id: 'reused-discovery-session' })
+  await f.clock.settle()
+  expect(requests.sort()).toEqual([`${endpoint}/api/ps`, `${endpoint}/api/show`])
+  expect(f.reads.filter(key => key === 'preferences:reused-discovery-session')).toHaveLength(1)
+  expect(f.reads.filter(key => key === 'connection-v1')).toHaveLength(1)
+  expect(f.state().connected).toBe(true)
+  expect(f.state().models.map(model => model.name)).toEqual(['first', 'second'])
+})
+
+test('a cloud selection needs only one model lookup at startup and none for effort changes', async ($, on) => {
+  const endpoint = 'http://cloud-startup:11434'
+  const model = 'example:cloud'
+  const f = setup(on, { ...initial, endpoint, models: [], preferences: { ...initial.preferences, model } })
+  const requests: string[] = []
+  f.http((_, e) => {
+    requests.push(e.url)
+    const text = JSON.stringify({ capabilities: ['tools'], thinking: { values: ['low', 'high'] } })
+    return { value: { status: 200, ok: true, headers: {}, text } }
+  })
+  on('classic.SessionStart', () => ({}))
+  await $.classic.SessionStart({ source: 'startup', session_id: 'ui-test' })
+  const ui = await $.ui.mount({ plugin: 'ollama', surface: 'desktop', component: 'AbovePrompt', requestId: 'cloud', props })
+  await ui.press({ key: 'settings' })
+  expect(f.state().models.map(value => value.name)).toEqual([model])
+  await ui.select({ key: 'effort', value: 'low' })
+  await f.clock.settle()
+  expect(f.state().preferences.fullEffort).toBe('low')
+  expect(requests).toEqual([`${endpoint}/api/show`])
+  await ui.unmount()
+})
+
+test('a warm catalog keeps choices visible offline and Advanced can refresh after recovery', async ($, on) => {
+  const endpoint = 'http://warm-offline:11434'
+  const f = setup(on, { ...initial, endpoint }, 'claude-desktop')
+  await f.clock.advance(600000)
+  f.values.set(`model-discovery-v2:${encodeURIComponent(endpoint)}`, {
+    at: f.clock.now() - 5000, models: initial.models.slice(0, 2), complete: true,
+  })
+  f.http(() => ({ deny: 'Connection refused' }))
+  on('classic.SessionStart', () => ({}))
+  on('settings.read', () => ({ value: {} }))
+  on('config.set', (_, e) => ({ value: e.value }))
+  await $.classic.SessionStart({ source: 'startup', session_id: 'ui-test' })
+  const ui = await $.ui.mount({ plugin: 'ollama', surface: 'desktop', component: 'AbovePrompt', requestId: 'offline', props })
+  await ui.press({ key: 'settings' })
+  await ui.press({ key: 'advanced' })
+  expect(f.state().models.map(model => model.name)).toEqual(['first', 'second'])
+  expect(f.state().connectionIssue).toContain('warm-offline')
+  expect(await ui.find({ type: 'Text', text: 'Connected' })).toBeUndefined()
+  f.http(() => ({ value: { status: 200, ok: true, headers: {}, text: '{"models":[],"capabilities":["tools"]}' } }))
+  await ui.press({ key: 'refresh' })
+  expect(f.state().connectionIssue).toBeUndefined()
+  expect(f.state().connected).toBe(true)
+  expect(await ui.find({ type: 'Text', text: 'Connected' })).toBeDefined()
+  expect(await ui.find({ key: 'refresh' })).toBeDefined()
+  await ui.press({ key: 'advanced' })
+  f.http(() => ({ deny: 'Connection refused' }))
+  await ui.press({ key: 'advanced' })
+  expect(await ui.find({ type: 'Text', text: 'Connected' })).toBeUndefined()
+  expect(await ui.find({ key: 'refresh' })).toBeDefined()
   await ui.unmount()
 })
 
@@ -292,10 +460,10 @@ test('connection is disclosed on demand and saves only on Enter', async ($, on) 
   const ui = await $.ui.mount({ plugin: 'ollama', surface: 'terminal', component: 'AbovePrompt', requestId: 'connection', props })
   expect(await ui.find({ key: 'endpoint' })).toBeUndefined()
   await ui.press({ key: 'settings' })
-    await ui.press({ key: 'advanced' })
+  await ui.press({ key: 'advanced' })
   expect((await ui.find({ key: 'endpoint' }))?.props).toMatchObject({ value: initial.endpoint, submitLabel: '' })
   expect(await ui.find({ type: 'Text', text: 'Connected' })).toBeDefined()
-  expect(await ui.find({ key: 'refresh' })).toBeUndefined()
+  expect(await ui.find({ key: 'refresh' })).toBeDefined()
   await ui.input({ key: 'endpoint', text: 'ftp://invalid', kind: 'change' })
   expect(writes).toEqual([])
   await ui.input({ key: 'endpoint', text: 'ftp://invalid' })
@@ -380,7 +548,8 @@ test('native new alias keeps the current chat’s model even when another chat s
   await ui.press({ key: 'settings' })
   expect(fixture.values.get('preferences:after-new')).toEqual({ version: 2, value: initial.preferences })
   expect(fixture.state().notice).toBe('')
-  expect(requested).toContain('http://saved-ollama:11434/api/tags')
+  expect(requested).toContain('http://saved-ollama:11434/api/show')
+  expect(requested.some(url => url.endsWith('/api/tags'))).toBe(false)
   expect(fixture.state().connected).toBe(true)
   expect((await ui.find({ key: 'compact-mode' }))?.props).toMatchObject({ value: 'full' })
   expect((await ui.find({ key: 'model' }))?.props).toMatchObject({ label: 'First ▾' })
@@ -718,59 +887,66 @@ test('/ollama opens settings without changing saved preferences or toggling clos
 test('the context picker saves supported presets per model and restores the reported default', async ($, on) => {
   const f = setup(on, { ...initial, modelWindow: { model: 'first', endpoint: initial.endpoint,
     detected: 200_000, effective: 200_000, maximum: 1_048_576, source: 'parameters' } })
-  f.http((_, e) => ({ value: { status: 200, ok: true, headers: {}, text: JSON.stringify(e.url.endsWith('/api/ps')
-    ? { models: [] }
-    : { capabilities: ['tools'], parameters: 'num_ctx 200000', model_info: { 'test.context_length': 1_048_576 } }) } }))
+  const requests: string[] = []
+  f.http((_, e) => {
+    requests.push(e.url)
+    return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify(e.url.endsWith('/api/ps')
+      ? { models: [] }
+      : { capabilities: ['tools'], parameters: 'num_ctx 200000', model_info: { 'test.context_length': 1_048_576 } }) } }
+  })
   const ui = await $.ui.mount({ plugin: 'ollama', surface: 'desktop', component: 'AbovePrompt', requestId: 'context-edit', props })
   await ui.press({ key: 'settings' })
   await ui.press({ key: 'advanced' })
   const key = `context-${initial.endpoint}-first`
-  expect(await ui.find({ key })).toMatchObject({ type: 'Select', props: { value: '200000', options: [
-    { value: '65536', label: '64K' }, { value: '131072', label: '128K' }, { value: '200000', label: '200K (Default)' },
+  expect(await ui.find({ key })).toMatchObject({ type: 'Select', props: { value: 'auto', options: [
+    { value: 'auto', label: 'Auto (200K)' }, { value: '65536', label: '64K' }, { value: '131072', label: '128K' }, { value: '200000', label: '200K' },
   ] } })
-  await ui.select({ key, value: '200000' })
+  await ui.select({ key, value: 'auto' })
   expect(f.writes).toEqual([])
+  requests.length = 0
   await ui.select({ key, value: '131072' })
+  expect(requests.sort()).toEqual([`${initial.endpoint}/api/ps`, `${initial.endpoint}/api/show`])
+  expect(f.state().modelWindow?.effective).toBe(131072)
   expect((await ui.find({ key }))?.props.value).toBe('131072')
   const override = `context-override-v1:${encodeURIComponent(JSON.stringify([initial.endpoint, 'first']))}`
   expect(f.values.get(override)).toBe(131_072)
   expect(f.writes).toEqual([override])
-  await ui.select({ key, value: '200000' })
+  requests.length = 0
+  await ui.select({ key, value: 'auto' })
+  expect(requests.sort()).toEqual([`${initial.endpoint}/api/ps`, `${initial.endpoint}/api/show`])
+  expect(f.state().modelWindow?.effective).toBe(200000)
   expect(f.values.has(override)).toBe(false)
-  expect((await ui.find({ key }))?.props.value).toBe('200000')
+  expect((await ui.find({ key }))?.props.value).toBe('auto')
   await ui.select({ key, value: '65536' })
   await ui.press({ key: 'model' })
   await ui.press({ key: 'model-option-second' })
   await ui.press({ key: 'advanced' })
-  expect((await ui.find({ key: `context-${initial.endpoint}-second` }))?.props.value).toBe('200000')
+  expect((await ui.find({ key: `context-${initial.endpoint}-second` }))?.props.value).toBe('auto')
   expect(f.values.get(override)).toBe(65_536)
   await ui.unmount()
 })
 
-test('Advanced selects the desktop server setting for an unloaded model and rechecks the running allocation', async ($, on) => {
+test('Auto detects the running allocation without reading Desktop settings or treating a model maximum as allocated', async ($, on) => {
   const f = setup(on, { ...initial, settingsOpen: true })
   let running = 0
   f.http((_, e) => ({ value: { status: 200, ok: true, headers: {}, text: JSON.stringify(e.url.endsWith('/api/ps')
     ? { models: running ? [{ name: 'first', context_length: running }] : [] }
     : { capabilities: ['tools'], model_info: { 'test.context_length': 262_144 } }) } }))
-  f.desktopContext(131_072)
   const ui = await $.ui.mount({ plugin: 'ollama', surface: 'desktop', component: 'AbovePrompt', requestId: 'context-auto', props })
   const key = `context-${initial.endpoint}-first`
   await ui.press({ key: 'advanced' })
-  expect((await ui.find({ key }))?.props).toMatchObject({ value: '131072', options: [
-    { value: '65536', label: '64K' }, { value: '131072', label: '128K (Default)' }, { value: '262144', label: '256K' },
+  expect((await ui.find({ key }))?.props).toMatchObject({ value: 'auto', options: [
+    { value: 'auto', label: 'Auto' }, { value: '65536', label: '64K' }, { value: '131072', label: '128K' }, { value: '262144', label: '256K' },
   ] })
-  expect(f.writes).toEqual([])
-  running = 131_072
-  await ui.press({ key: 'advanced' })
-  await ui.press({ key: 'advanced' })
-  expect((await ui.find({ key }))?.props).toMatchObject({ value: '131072', options: [
-    { value: '65536', label: '64K' }, { value: '131072', label: '128K (Default)' },
-  ] })
-  running = 65_536
-  await ui.press({ key: 'advanced' })
-  await ui.press({ key: 'advanced' })
-  expect((await ui.find({ key }))?.props).toMatchObject({ value: '65536', options: [{ value: '65536', label: '64K' }] })
+  for (const size of [131_072, 65_536]) {
+    running = size
+    await ui.press({ key: 'advanced' })
+    await ui.press({ key: 'advanced' })
+    expect((await ui.find({ key }))?.props.value).toBe('auto')
+    expect((await ui.find({ key }))?.props.options).toContainEqual({ value: 'auto', label: `Auto (${size / 1024}K)` })
+    expect(f.state().modelWindow?.effective).toBe(size)
+  }
+  expect(f.processes).toEqual([])
   expect(f.writes).toEqual([])
   await ui.unmount()
 })
@@ -783,7 +959,7 @@ test('a supported nonpreset model default can be selected below a larger running
   const ui = await $.ui.mount({ plugin: 'ollama', surface: 'desktop', component: 'AbovePrompt', requestId: 'context-declared', props })
   await ui.press({ key: 'advanced' })
   const key = `context-${initial.endpoint}-first`
-  expect((await ui.find({ key }))?.props.value).toBe('262144')
+  expect((await ui.find({ key }))?.props.value).toBe('auto')
   expect((await ui.find({ key }))?.props.options).toContainEqual({ value: '200000', label: '200K' })
   await ui.select({ key, value: '200000' })
   expect(f.values.get(`context-override-v1:${encodeURIComponent(JSON.stringify([initial.endpoint, 'first']))}`)).toBe(200_000)
@@ -796,8 +972,8 @@ test('the context picker lists all five presets at 1M and retains an existing cu
       effective: 197_117, override: 197_117, source: 'manual' } })
   const ui = await $.ui.mount({ plugin: 'ollama', surface: 'desktop', component: 'AbovePrompt', requestId: 'context-presets', props })
   expect(await ui.find({ key: `context-${initial.endpoint}-first` })).toMatchObject({ type: 'Select', props: { value: '197117', options: [
-    { value: '65536', label: '64K' }, { value: '131072', label: '128K' }, { value: '197117', label: '197,117' },
-    { value: '262144', label: '256K' }, { value: '524288', label: '512K' }, { value: '1048576', label: '1M (Default)' },
+    { value: 'auto', label: 'Auto (1M)' }, { value: '65536', label: '64K' }, { value: '131072', label: '128K' }, { value: '197117', label: '197,117' },
+    { value: '262144', label: '256K' }, { value: '524288', label: '512K' }, { value: '1048576', label: '1M' },
   ] } })
   // A smaller reported capacity caps the effective window without erasing the saved limit.
   Object.assign(f.state().modelWindow!, { detected: 131_072, effective: 131_072 })
@@ -818,11 +994,11 @@ test('a saved limit equal to the current default can be released', async ($, on)
   const key = `context-${initial.endpoint}-first`
   const ui = await $.ui.mount({ plugin: 'ollama', surface: 'desktop', component: 'AbovePrompt', requestId: 'context-pinned', props })
   expect((await ui.find({ key }))?.props).toMatchObject({ value: '65536', options: [
-    { value: '65536', label: '64K (Default)' },
+    { value: 'auto', label: 'Auto (64K)' }, { value: '65536', label: '64K' },
   ] })
-  await ui.select({ key, value: '65536' })
+  await ui.select({ key, value: 'auto' })
   expect(f.values.has(override)).toBe(false)
-  expect((await ui.find({ key }))?.props.value).toBe('65536')
+  expect((await ui.find({ key }))?.props.value).toBe('auto')
   await ui.unmount()
 })
 

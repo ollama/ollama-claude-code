@@ -26,11 +26,11 @@ The mod applies your Ollama model and effort when it sends a request to Ollama. 
 | **Subagents** | Claude | Selected Ollama model |
 | **Off** | Claude | Claude |
 
-New chats inherit your last saved model, mode, and effort. Resuming an existing chat restores its own setup. The model picker includes local models and available Ollama cloud models. Type to search.
+New chats inherit your last saved model, mode, and effort. Resuming an existing chat restores its own setup. With **Off** selected, startup makes no Ollama requests. Otherwise, startup checks just the selected model. Open `/ollama model` to browse and search local and cloud models. Some local models only report tool support when selected. If a model reports that it can’t run tools, the picker keeps your previous choice. Use **Advanced → Refresh** to reload the list.
 
 The settings panel shows the Ollama model and its supported effort options. The mode selector stays in the status bar while settings are open. Select the X to close the panel. Errors remain visible when settings are closed.
 
-Open **Advanced** for context length and the Ollama address. The context length picker offers **64K**, **128K**, **256K**, **512K**, and **1M** up to the reported limit. It also includes the running allocation and any configured default within that limit. Choosing the running allocation or the value marked **(Default)** clears the mod's saved limit. If the running allocation is larger than the configured default, choosing the smaller value sets an explicit limit. **Auto** appears when Ollama hasn't reported a size.
+Open **Advanced** for context length and the Ollama address. Context length defaults to **Auto**. It follows Ollama's running allocation, the model's configured context length or the cloud model's reported limit. When Ollama hasn't reported a size, the mod leaves the host limit alone. Choose a smaller limit under **Advanced** to cap the current model at this address. Select **Auto** to clear the override.
 
 ### Commands
 

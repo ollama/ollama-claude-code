@@ -1760,6 +1760,42 @@ test('routed failures publish one safe model-specific notice while retaining the
   }
 })
 
+test('window capture and every routed step share one live capability lookup per turn', async () => {
+  const f = fixture()
+  const shows: string[] = []
+  const answer = f.engine.http.fetch
+  Object.assign(f.engine.http, { fetch: async (url: string, init?: unknown) => {
+    if (url.endsWith('/api/show')) shows.push(url)
+    return (answer as (url: string, init?: unknown) => Promise<unknown>)(url, init)
+  } })
+  await f.step(f.id, 'claude-native', async model => { await executionFetch(f.engine, f.request(model), f.transport) }, undefined, 0)
+  expect(shows).toHaveLength(1)
+  for (const index of [1, 2]) {
+    await f.step(f.id, 'claude-native', async model => { await executionFetch(f.engine, f.request(model), f.transport) }, undefined, index)
+  }
+  expect(shows).toHaveLength(1)
+  expect(f.sent).toHaveLength(3)
+  await f.step(`${f.id}-next`, 'claude-native', async model => { await executionFetch(f.engine, f.request(model), f.transport) })
+  expect(shows).toHaveLength(2)
+})
+
+test('a cached window cannot substitute for live request capabilities', async () => {
+  const f = fixture()
+  f.stored.set(`model-discovery-v1:${encodeURIComponent('http://127.0.0.1:11434')}`, [
+    { name: f.preferences.model, isCloud: false, contextLength: 8192, isDecision: false, efforts: [] },
+  ])
+  let calls = 0
+  f.engine.http.fetch = async url => {
+    if (url.endsWith('/api/show')) calls++
+    throw new Error('unreachable')
+  }
+  await f.step(f.id, 'claude-native', async model => {
+    expect((await executionFetch(f.engine, f.request(model), f.transport)).deny).toContain("Can't reach Ollama")
+  })
+  expect(calls).toBe(2)
+  expect(f.sent).toHaveLength(0)
+})
+
 test('a later success on the same model clears its failure notice and leaves other notices', async () => {
   const f = fixture('full', true)
   const unavailable = Object.assign(async () => ({ value: { ...ok.value, status: 503, ok: false } }),

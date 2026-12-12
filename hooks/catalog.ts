@@ -61,17 +61,26 @@ export function modelChoices<T extends Pick<OllamaModel, 'name' | 'isCloud' | 'i
   }).sort(compareModels)
 }
 
-export function cloudModels(text: string): OllamaModel[] {
-  const data = JSON.parse(text) as { models?: { name?: string; capabilities?: string[]; details?: { context_length?: number } }[] }
-  if (!Array.isArray(data.models) || data.models.some(model => !model || typeof model.name !== 'string' || !model.name.trim() || !Array.isArray(model.capabilities))) throw new Error('Ollama returned an invalid cloud model list.')
-  return data.models.flatMap(model => {
-    if (!model.name?.trim() || !isChatModel(model.capabilities)) return []
-    const name = isCloudModel(model.name) ? model.name : `${model.name}${model.name.includes(':') ? '-cloud' : ':cloud'}`
-    const length = model.details?.context_length
-    return [{ name, isCloud: true, isDecision: false, contextLength: Number.isSafeInteger(length) && length! > 0 ? length! : 0, efforts: [] }]
+// A local daemon may list only names. The hosted catalog also supplies
+// capabilities, so it can exclude non-chat models before selection.
+export function tagModels(text: string, cloud: boolean): OllamaModel[] {
+  type Tag = { name: string; capabilities?: string[]; remote_host?: string; details?: { context_length?: number } }
+  const { models } = JSON.parse(text) as { models?: Tag[] }
+  if (!Array.isArray(models) || models.some(row => !row || typeof row.name !== 'string' || !row.name.trim() ||
+      ((cloud || row.capabilities !== undefined) && !Array.isArray(row.capabilities)))) throw new Error('Ollama returned an invalid model list.')
+  return models.flatMap(row => {
+    if (row.capabilities && !isChatModel(row.capabilities)) return []
+    const name = cloud && !isCloudModel(row.name) ? row.name + (row.name.includes(':') ? '-cloud' : ':cloud') : row.name
+    const isCloud = cloud || isCloudModel(name, row.remote_host)
+    const length = row.details?.context_length
+    return [{ name, isCloud, isDecision: false, contextLength: isCloud && Number.isSafeInteger(length) && length! > 0 ? length! : 0, efforts: [] }]
   })
 }
 
-export function mergeModels(local: OllamaModel[], cloud: OllamaModel[]): OllamaModel[] {
-  return [...new Map([...cloud, ...local].map(model => [model.name, model])).values()].sort((a, b) => a.name.localeCompare(b.name))
+export function cloudModels(text: string): OllamaModel[] {
+  return tagModels(text, true)
+}
+
+export function mergeModels(preferred: OllamaModel[], fallback: OllamaModel[]): OllamaModel[] {
+  return [...new Map([...fallback, ...preferred].map(model => [model.name, model])).values()].sort((a, b) => a.name.localeCompare(b.name))
 }

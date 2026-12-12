@@ -7,9 +7,9 @@ test('the guard recognizes configured, cached and legacy names without modifying
   const values = new Map<string, unknown>([
     ['preferences:guard', { version: 2, value: { enabled: false, mode: 'full', model: 'selected' } }],
     ['model-catalog-v1', [{ model: 'old:latest' }]],
-    [`model-discovery-v1:${encodeURIComponent(base)}`, [
+    [`model-discovery-v2:${encodeURIComponent(base)}`, { at: 10, complete: true, models: [
       { name: 'cached:cloud', isCloud: true, isDecision: false, contextLength: 0, efforts: [] },
-    ]],
+    ] }],
   ])
   const engine = {
     session: { id: async () => 'guard' },

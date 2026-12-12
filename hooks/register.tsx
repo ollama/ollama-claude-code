@@ -1,8 +1,8 @@
 import type { EngineInterface, Register } from 'claude-code'
 import { loadPreferences, savePreferences } from './settings'
-import type { Preferences } from './settings'
+import type { OllamaModel, Preferences, ViewState } from '../types'
 import { getConnection, saveConnection } from './ollama'
-import { loadModels } from './discovery'
+import { loadModels, readCachedModels } from './discovery'
 import {
   copyChatPreferences, forgetAliasedPreferences, getPreferences, invalidatePreferences, notice,
   preferenceOwner, preferenceRevision, preferencesForRender, readView, rememberClear, updateView,
@@ -10,7 +10,7 @@ import {
 import { modeLabels, renderUI } from './ui'
 import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, forgetChat, recordResponse } from './execution'
 import { flushTemplates, moveLegacyTemplates } from './templates'
-import { refreshConfiguredWindow, resetWindows, saveModelWindow } from './window'
+import { lookupWindow, refreshConfiguredWindow, resetWindows, saveModelWindow } from './window'
 import { composeRoutingContext, forgetRoutingContext, submitRoutingContext, refreshQueuedRoutingContext } from './context'
 import { connectionAddress } from './route'
 
@@ -19,9 +19,18 @@ function message(error: unknown): string {
 }
 
 let refreshVersion = 0
+let selectionVersion = 0
 let refreshedSession = ''
 
-async function refresh($: EngineInterface, requested = false, ifStale = false): Promise<void> {
+// A list refresh has no effort settings. Keep the selection's live details
+// when it is still present in the refreshed list for this endpoint.
+function pickerRows(current: ViewState, models: OllamaModel[]): OllamaModel[] {
+  const selected = current.models.find(row => row.name === current.preferences.model)
+  return selected?.efforts.length ? models.map(row => row.name === selected.name ? selected : row) : models
+}
+
+async function refresh($: EngineInterface, reason: 'session' | 'picker' | 'refresh' = 'session'): Promise<void> {
+  const requested = reason === 'refresh'
   const version = ++refreshVersion
   const revision = preferenceRevision
   const owner = await $.session.id()
@@ -29,30 +38,53 @@ async function refresh($: EngineInterface, requested = false, ifStale = false): 
   try {
     const preferences = await getPreferences($)
     const connection = await getConnection($)
+    // Restore saved choices locally. Only the picker or an explicit refresh
+    // needs to enumerate every local and cloud model.
+    const saved = reason === 'session' ? await readCachedModels($, connection) : undefined
     if (version !== refreshVersion || await $.session.id() !== owner) return
     await updateView($, current => ({ ...current, ...(revision === preferenceRevision ? { preferences } : {}),
-      ...(current.endpoint !== connection.base ? { connected: false, connectionIssue: undefined, notice: '' } : {}), endpoint: connection.base }))
-    const discovery = await loadModels($, connection, !ifStale)
-    const { models, connected, connectionIssue } = discovery
-    if (version !== refreshVersion || await $.session.id() !== owner) return
-    await updateView($, current => ({ ...current, models, connected, connectionIssue, notice: requested ? '' : current.notice }))
-    if (!ifStale) await refreshConfiguredWindow($).catch(() => undefined)
+      ...(current.endpoint !== connection.base ? { models: [], connected: false, connectionIssue: undefined, notice: '' } : {}),
+      ...(saved ? { models: saved, connected: false, connectionIssue: undefined } : {}), endpoint: connection.base }))
+    if (reason !== 'session') {
+      const { models, connected, connectionIssue } = await loadModels($, connection, requested, async models => {
+        if (version !== refreshVersion || await $.session.id() !== owner) return
+        await updateView($, current => ({ ...current, models: pickerRows(current, models), connected: false }))
+      })
+      if (version !== refreshVersion || await $.session.id() !== owner) return
+      await updateView($, current => ({ ...current, models: pickerRows(current, models), connected, connectionIssue, notice: requested ? '' : current.notice }))
+    }
+    if (reason !== 'picker' && version === refreshVersion) {
+      await refreshConfiguredWindow($, { owner, connection, inspect: requested,
+        preferences: revision === preferenceRevision ? preferences : undefined }).catch(() => undefined)
+    }
   } catch (error) {
     if (version !== refreshVersion || await $.session.id() !== owner) return
     await updateView($, current => ({ ...current, connected: false, connectionIssue: message(error), notice: requested ? '' : current.notice }))
   }
 }
 
-async function persist($: EngineInterface, patch: Partial<Preferences>, owner?: string): Promise<void> {
-  invalidatePreferences()
+async function persist($: EngineInterface, patch: Partial<Preferences>, owner?: string): Promise<Preferences> {
+  const selection = patch.model ? ++selectionVersion : undefined
   const sessionId = owner ?? await $.session.id()
+  // A picker choice is explicit. A typed name while Off can be saved offline.
+  const check = patch.model && sessionId === await $.session.id() &&
+    (owner !== undefined || (await preferencesForRender($, sessionId)).enabled)
+  const connection = check ? await getConnection($) : undefined
+  const prepared = connection && patch.model ? await lookupWindow($, connection, patch.model) : undefined
+  // Another selection or a change of chat can overtake a slow metadata request.
+  if (selection && ((connection && sessionId !== await $.session.id()) || selection !== selectionVersion)) return getPreferences($)
+  if (prepared?.unsupported) throw prepared.unsupported
+  invalidatePreferences()
   const savedOwner = await preferenceOwner($, sessionId)
   try {
     const preferences = await savePreferences($, savedOwner, patch)
     if (await $.session.id() === sessionId) {
       await updateView($, current => ({ ...current, preferences, notice: '' }))
-      void refreshConfiguredWindow($).catch(() => undefined)
+      if ('enabled' in patch || 'model' in patch || 'mode' in patch) {
+        void refreshConfiguredWindow($, { owner: sessionId, preferences, connection, prepared }).catch(() => undefined)
+      }
     }
+    return preferences
   } catch (error) {
     // A chat save can succeed before publishing its new-chat default fails.
     // Show what execution will actually read, alongside the save warning.
@@ -72,7 +104,8 @@ async function change<K extends keyof Preferences>($: EngineInterface, field: K,
 async function endpoint($: EngineInterface, value: string): Promise<void> {
   try {
     await saveConnection($, value)
-    await refresh($, true)
+    selectionVersion++
+    await refresh($, 'refresh')
   } catch (error) { await notice($, message(error)) }
 }
 
@@ -81,11 +114,8 @@ async function contextLimit($: EngineInterface, value: string, owner: string, ba
   try {
     const connection = await getConnection($)
     if (connection.base !== base || await $.session.id() !== owner) return
-    const modelWindow = await saveModelWindow($, connection, model, value)
-    if (await $.session.id() !== owner) return
-    await updateView($, current => current.endpoint === base && current.preferences.model === model
-      ? { ...current, modelWindow, notice: '' } : current)
-    await refreshConfiguredWindow($)
+    const saved = await saveModelWindow($, connection, model, value)
+    if (await $.session.id() === owner) await refreshConfiguredWindow($, { owner, prepared: { window: saved } })
   } catch (error) { if (await $.session.id() === owner) await notice($, message(error)) }
 }
 
@@ -130,6 +160,7 @@ export const register: Register = on => {
   on('session.end', async ($, e, next) => {
     if (await isLaunched($)) return next(e)
     invalidatePreferences()
+    selectionVersion++
     if (e.reason === 'clear') rememberClear(e.sessionId)
     forgetChat(e.sessionId)
     forgetRoutingContext(e.sessionId)
@@ -164,19 +195,20 @@ export const register: Register = on => {
       if (!command || (command === 'model' && !rest.length)) {
         const openMenu = command === 'model' ? { key: 'model' as const } : null
         await updateView($, current => ({ ...current, settingsOpen: true, openMenu }))
-        if (openMenu) void refresh($, false, true).catch(() => undefined)
+        if (openMenu) void refresh($, 'picker').catch(() => undefined)
         return {}
       }
-      if (command === 'model') await persist($, { model: rest.join(' ') })
-      else if (command === 'off' || command === 'never') await persist($, { enabled: false })
+      let saved: Preferences | undefined
+      if (command === 'model') saved = await persist($, { model: rest.join(' ') })
+      else if (command === 'off' || command === 'never') saved = await persist($, { enabled: false })
       else if (command === 'full' || command === 'subagent') {
         if (rest.length) throw new Error('Choose a model with /ollama model MODEL. Use /ollama full or /ollama subagent to switch modes.')
-        await persist($, { mode: command, enabled: true })
+        saved = await persist($, { mode: command, enabled: true })
       } else if (command !== 'status') return { text: 'Use /ollama model [MODEL], /ollama full, /ollama subagent, /ollama off, or /ollama status.', isTextDisplayOnly: true }
       if (command !== 'status' && await $.env.get('CLAUDE_CODE_ENTRYPOINT') === 'claude-desktop') {
         return {}
       }
-      const preferences = await getPreferences($)
+      const preferences = saved ?? await getPreferences($)
       if (command === 'model') return { text: `Ollama model · ${preferences.model}`, isTextDisplayOnly: true }
       if (!preferences.enabled) return { text: 'Ollama off · Claude runs this chat and its subagents.', isTextDisplayOnly: true }
       return { text: `Ollama · ${modeLabels[preferences.mode]} · ${preferences.model}`, isTextDisplayOnly: true }
@@ -250,12 +282,12 @@ export const register: Register = on => {
         if (await $.session.id() !== owner) return
         const openingModel = openMenu?.key === 'model' && (await readView($)).openMenu?.key !== 'model'
         await updateView($, current => ({ ...current, openMenu }))
-        if (openingModel) void refresh($, false, true).catch(() => undefined)
-        if (openMenu?.key === 'advanced' && state.connected) await refreshConfiguredWindow($).catch(() => undefined)
+        if (openingModel) void refresh($, 'picker').catch(() => undefined)
+        if (openMenu?.key === 'advanced' && (state.connected || !state.preferences.enabled)) await refreshConfiguredWindow($, { owner, inspect: true }).catch(() => undefined)
       },
       setEndpoint: value => endpoint($, value),
       setContext: value => contextLimit($, value, owner, state.endpoint, state.preferences.model),
-      refresh: () => refresh($, true),
+      refresh: () => refresh($, 'refresh'),
     })
   })
 }

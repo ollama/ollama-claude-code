@@ -39,22 +39,20 @@ function contextLengthLabel(tokens: number): string {
   return tokens.toLocaleString('en-US')
 }
 
-function contextLengthOptions(window: ModelWindow | undefined, automatic: number | undefined) {
+function contextLengthOptions(window: ModelWindow | undefined) {
   const limit = window?.detected ?? window?.maximum ?? Infinity
   const sizes = new Set(contextPresets.filter(size => size <= limit))
   if (window?.defaultContext && window.defaultContext <= limit) sizes.add(window.defaultContext)
-  if (automatic) sizes.add(automatic)
   if (window?.override) sizes.add(window.override)
   const options = [...sizes].sort((a, b) => a - b).map(size => {
     const label = contextLengthLabel(size)
-    if (size === automatic && size === window?.defaultContext) return { value: String(size), label: `${label} (Default)` }
     if (size === window?.override && window.effective && window.effective < size) {
       return { value: String(size), label: `${label} (using ${contextLengthLabel(window.effective)})` }
     }
     return { value: String(size), label }
   })
-  if (automatic === undefined) options.unshift({ value: 'auto', label: 'Auto' })
-  return options
+  const label = window?.detected ? `Auto (${contextLengthLabel(window.detected)})` : 'Auto'
+  return [{ value: 'auto', label }, ...options]
 }
 
 export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>, state: UIState, actions: UIActions) {
@@ -114,8 +112,7 @@ export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>
     </Box>
   }
   const window = state.modelWindow?.model === model && state.modelWindow.endpoint === state.endpoint ? state.modelWindow : undefined
-  const automaticContext = window?.detected ?? window?.defaultContext ?? (window?.override === undefined ? window?.effective : undefined)
-  const contextValue = String(window?.override ?? automaticContext ?? 'auto')
+  const contextValue = String(window?.override ?? 'auto')
   const native = preferences.mode === 'subagent'
   const modelId = !preferences.enabled ? '' : native ? await $.session.model().catch(() => '') : model
   const summary = preferences.enabled ? displayName(native && modelId === 'default' ? '' : modelId) : ''
@@ -166,15 +163,12 @@ export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>
           ) : null}
           {advanced ? <Box key="settings-details" flexDirection="column" rowGap={settingsGap}>
             {model ? field('Context length', label => <Select key={`context-${state.endpoint}-${model}`} label={label} value={contextValue}
-              options={contextLengthOptions(window, automaticContext)}
-              onSelect={value => {
-                const setting = value === String(automaticContext) ? 'auto' : value
-                if (setting !== String(window?.override ?? 'auto')) return actions.setContext(setting)
-              }} />) : null}
+              options={contextLengthOptions(window)}
+              onSelect={value => value !== contextValue ? actions.setContext(value) : undefined} />) : null}
             {field('Ollama address', label => <Box key="connection" flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1}>
               <Input key="endpoint" label={label} value={state.endpoint} placeholder="http://localhost:11434" submitLabel={isTerminal ? '' : 'Save'} onSubmit={actions.setEndpoint} />
-              {state.connected ? <Text key="connection-status" dimColor>Connected</Text>
-                : <Button key="refresh" plain label="Refresh" onPress={actions.refresh} />}
+              {state.connected ? <Text key="connection-status" dimColor>Connected</Text> : null}
+              <Button key="refresh" plain label="Refresh" onPress={actions.refresh} />
             </Box>)}
           </Box> : null}
         </Box>

@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { EngineInterface } from 'claude-code'
 import { parseShow } from '../hooks/route'
-import { captureWindow, readModelWindow, releaseWindow, resetWindows, saveModelWindow } from '../hooks/window'
+import { captureWindow, readModelWindow, refreshConfiguredWindow, releaseWindow, resetWindows, saveModelWindow } from '../hooks/window'
 
 const local = { base: 'http://localhost:11434', key: '' }
 const cloud = { base: 'https://ollama.com', key: '' }
@@ -70,6 +70,54 @@ test('manual windows are endpoint/model scoped, bounded by known maximum, and re
   f.offline()
   expect((await readModelWindow(f.engine, local, 'large')).effective).toBe(65536)
   expect(await saveModelWindow(f.engine, local, 'large', 'auto')).toMatchObject({ source: 'unknown' })
+})
+
+async function setMode(f: ReturnType<typeof fixture>, mode: 'subagent' | 'full') {
+  await f.engine.store.set('connection-v1', local.base)
+  await f.engine.store.set('preferences:window-test', { version: 2, value: { enabled: true, mode, model: 'large' } })
+  await refreshConfiguredWindow(f.engine)
+}
+
+test('Subagents limits only live workers and restores Claude’s cap after the last one', async () => {
+  const f = fixture('200000')
+  await resetWindows(f.engine)
+  f.running(32768)
+  await setMode(f, 'subagent')
+  expect(f.value()).toBe('200000')
+  const worker = {}
+  await captureWindow(f.engine, worker, local, 'large')
+  expect(f.value()).toBe('32768')
+  await releaseWindow(f.engine, worker)
+  expect(f.value()).toBe('200000')
+  await setMode(f, 'full')
+  expect(f.value()).toBe('32768')
+  await setMode(f, 'subagent')
+  expect(f.value()).toBe('200000')
+  await resetWindows(f.engine)
+})
+
+test('Full replaces the startup allocation on a live lookup and respects other active runs', async () => {
+  const f = fixture()
+  await resetWindows(f.engine)
+  f.running(32768)
+  await setMode(f, 'full')
+  expect(f.value()).toBe('32768')
+  const old = {}, newer = {}
+  await captureWindow(f.engine, old, local, 'large')
+  f.running(131072)
+  await captureWindow(f.engine, newer, local, 'large')
+  expect(f.value()).toBe('32768')
+  await releaseWindow(f.engine, old)
+  expect(f.value()).toBe('131072')
+  await releaseWindow(f.engine, newer)
+  expect(f.value()).toBe('131072')
+  f.running(16384)
+  const smaller = {}
+  await captureWindow(f.engine, smaller, local, 'large')
+  await releaseWindow(f.engine, smaller)
+  expect(f.value()).toBe('16384')
+  await resetWindows(f.engine)
+  expect(f.value()).toBeUndefined()
 })
 
 test('overlapping workers retain the smaller captured limit and restore an explicit user cap', async () => {
