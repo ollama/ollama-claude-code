@@ -1235,13 +1235,14 @@ test('a disconnected subagent stops at the saved address while the native main c
 
 test('completion-only errors surface for Ollama while cancellation and native turns stay quiet', async () => {
   for (const [mode, reason] of [['full', 'error'], ['full', 'aborted'], ['subagent', 'error']] as const) for (const newStep of [false, true]) {
-    const f = fixture(mode)
+    const f = fixture(mode, true)
     const transport = Object.assign(async () => ({ value: { ...ok.value, headers: { 'x-request-id': 'completed-request' } } }),
       { signal: f.controller.signal, origin: { plugin: 'engine', tier: 'core' } }) as unknown as FetchNext
     await f.step(f.id, 'claude-native', async model => { await executionFetch(f.engine, f.request(model), transport) })
     if (newStep) await f.step(f.id, 'claude-native', async () => {}, undefined, 1)
     await executionComplete(f.engine, { turnId: f.id, answer: '', durationMs: 1, isAborted: reason === 'aborted', reason },
       (async () => ({})) as unknown as Parameters<Hook<'turn.complete'>>[2])
+    expect((await readView(f.engine)).routingWarning).toBeUndefined()
     const visible = f.logs.filter(log => log.to === 'transcript')
     if (mode === 'full' && reason === 'error') {
       expect(visible).toHaveLength(1)
@@ -1329,7 +1330,7 @@ test('a cached window cannot substitute for live request capabilities', async ()
   expect(f.sent).toHaveLength(0)
 })
 
-test('a later success on the same model clears its failure notice and leaves other notices', async () => {
+test('a later success clears its own error or routing warning and leaves other notices', async () => {
   const f = fixture('full', true)
   const unavailable = Object.assign(async () => ({ value: { ...ok.value, status: 503, ok: false } }),
     { signal: f.controller.signal, origin: { plugin: 'engine', tier: 'core' } }) as unknown as FetchNext
@@ -1338,7 +1339,18 @@ test('a later success on the same model clears its failure notice and leaves oth
   await f.run(`${f.id}-recovered`)
   expect((await readView(f.engine)).notice).toBe('')
   await updateView(f.engine, state => ({ ...state, notice: 'Could not save this change. Try again.' }))
+  // A parallel worker's request neither counts for a missed turn nor clears its warning.
+  const worker = `${f.id}-worker`
+  const missed = `${f.id}-missed`
+  await f.step(missed, 'claude-native', () => f.run(worker, worker))
+  await f.finish(missed)
+  await f.finish(worker, worker)
+  expect((await readView(f.engine)).routingWarning?.turnId).toBe(missed)
   await f.run(`${f.id}-saved`)
+  // A later tool step without a request doesn't undo the earlier acceptance.
+  await f.step(`${f.id}-saved`, 'claude-native', async () => {}, undefined, 1)
+  await f.finish(`${f.id}-saved`)
+  expect((await readView(f.engine)).routingWarning).toBeUndefined()
   expect((await readView(f.engine)).notice).toBe('Could not save this change. Try again.')
 })
 

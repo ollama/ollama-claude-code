@@ -70,8 +70,7 @@ test('Ollama commands leave the native model selection alone', async ($, on) => 
   await run('ollama', 'off')
   await run('ollama', 'model second')
   expect(f.state().preferences).toMatchObject({ enabled: false, model: 'second' })
-  await run('ollama', 'subagent')
-  expect((await run('ollama', 'status')).text).toContain('Subagents · second')
+  expect((await run('ollama', 'subagent')).text).toContain('Subagents · second')
   await run('ollama', 'full')
   expect(commands).toEqual([])
   expect((await run('model', 'claude-sonnet')).text).toBe('Native')
@@ -241,7 +240,46 @@ test('a warm catalog keeps choices visible offline and Advanced can refresh afte
   await ui.unmount()
 })
 
-test('the bar follows changes from another process on status and on the next prompt', async ($, on) => {
+test('the bar warns only after a routed answer without an Ollama request', async ($, on) => {
+  const f = setup(on)
+  f.http(() => ({ value: { status: 200, ok: true, headers: {}, text: '{"capabilities":["tools"]}' } }))
+  // The host returns an answer without exposing the model request to the mod.
+  on('turn.step', async function* (_, e) {
+    yield { kind: 'text', index: 0, text: 'done' }
+    return { turnId: e.turnId, index: e.index, answer: 'done', toolUses: [], stopReason: 'end_turn', usage: null }
+  })
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  const ui = await $.ui.mount({ plugin: 'ollama', surface: 'desktop', component: 'AbovePrompt', requestId: 'routing', props })
+  const terminal = await $.ui.mount({ plugin: 'ollama', surface: 'terminal', component: 'AbovePrompt', requestId: 'routing-terminal', props })
+  const warning = () => ui.find({ type: 'Text', text: /Claude answered instead of Ollama/ })
+  const command = (args: string) => $.command.run({ command: 'ollama', args, origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
+  const turn = async (turnId: string, agentId?: string) => {
+    for await (const _ of $.turn.step({ turnId, agentId, index: 0, model: 'claude-native', messageCount: 1 })) { /* drain */ }
+    expect(await warning()).toBeUndefined()
+    await $.turn.complete({ turnId, agentId, answer: 'done', durationMs: 1, isAborted: false, reason: 'answer' })
+    await f.clock.settle()
+  }
+  await turn('full')
+  const message = await warning()
+  expect(message?.props.color).toBe('warning')
+  expect(message?.text).toContain('Ask an administrator to enable it in managed settings.')
+  expect((await terminal.find({ type: 'Text', text: message?.text }))?.props.color).toBe('warning')
+  expect(await ui.find({ type: 'Link' })).toBeUndefined()
+  await command('off')
+  await f.clock.settle()
+  expect(await warning()).toBeUndefined()
+  await turn('off')
+  expect(f.state().routingWarning).toBeUndefined()
+  await command('subagent')
+  await turn('native')
+  expect(await warning()).toBeUndefined()
+  await turn('worker', 'agent')
+  expect((await warning())?.text).toBe(message?.text)
+  await terminal.unmount()
+  await ui.unmount()
+})
+
+test('the bar follows changes from another process on the next prompt', async ($, on) => {
   const f = setup(on, { ...initial, preferences: { ...initial.preferences, enabled: false } }, 'claude-desktop')
   f.http(() => ({ value: { status: 200, ok: true, headers: {}, text: '{"models":[],"capabilities":["tools"]}' } }))
   on('settings.read', () => ({ value: {} }))
@@ -255,11 +293,9 @@ test('the bar follows changes from another process on status and on the next pro
   await ui.redraw(props)
   expect(f.reads).toHaveLength(reads)
   f.values.set('preferences:ui-test:enabled', { version: 1, value: true })
-  const status = await $.command.run({ command: 'ollama', args: 'status', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
-  expect(status.text).toBe('Ollama · Full · first')
+  await prompt()
   await ui.redraw(props)
   expect(await mode()).toBe('full')
-  await prompt()
   f.values.set('preferences:ui-test:model', { version: 1, value: 'second' })
   await prompt()
   await ui.redraw(props)

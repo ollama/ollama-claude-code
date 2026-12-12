@@ -43,7 +43,7 @@ async function refresh($: EngineInterface, reason: 'session' | 'picker' | 'refre
     const saved = reason === 'session' ? await readCachedModels($, connection) : undefined
     if (version !== refreshVersion || await $.session.id() !== owner) return
     await updateView($, current => ({ ...current, ...(revision === preferenceRevision ? { preferences } : {}),
-      ...(current.endpoint !== connection.base ? { models: [], connected: false, connectionIssue: undefined, notice: '' } : {}),
+      ...(current.endpoint !== connection.base ? { models: [], connected: false, connectionIssue: undefined, notice: '', routingWarning: undefined } : {}),
       ...(saved ? { models: saved, connected: false, connectionIssue: undefined } : {}), endpoint: connection.base }))
     if (reason !== 'session') {
       const { models, connected, connectionIssue } = await loadModels($, connection, requested, async models => {
@@ -79,8 +79,9 @@ async function persist($: EngineInterface, patch: Partial<Preferences>, owner?: 
   try {
     const preferences = await savePreferences($, savedOwner, patch)
     if (await $.session.id() === sessionId) {
-      await updateView($, current => ({ ...current, preferences, notice: '' }))
-      if ('enabled' in patch || 'model' in patch || 'mode' in patch) {
+      const routingChanged = 'enabled' in patch || 'model' in patch || 'mode' in patch
+      await updateView($, current => ({ ...current, preferences, notice: '', routingWarning: routingChanged ? undefined : current.routingWarning }))
+      if (routingChanged) {
         void refreshConfiguredWindow($, { owner: sessionId, preferences, connection, prepared }).catch(() => undefined)
       }
     }
@@ -140,7 +141,7 @@ export const register: Register = on => {
     // Shrink a store left large by earlier versions before startup reads it.
     await moveLegacyTemplates($).catch(() => undefined)
     const started = await next(e)
-    await $.command.register({ name: 'ollama', description: 'Configure Ollama for this chat', argumentHint: '[model [MODEL] | full | subagent | off | status]', immediate: true })
+    await $.command.register({ name: 'ollama', description: 'Configure Ollama for this chat', argumentHint: '[model [MODEL] | full | subagent | off]', immediate: true })
     await refresh($).catch(() => undefined)
     void forgetAliasedPreferences($).catch(() => undefined)
     return started
@@ -198,17 +199,14 @@ export const register: Register = on => {
         if (openMenu) void refresh($, 'picker').catch(() => undefined)
         return {}
       }
-      let saved: Preferences | undefined
-      if (command === 'model') saved = await persist($, { model: rest.join(' ') })
-      else if (command === 'off' || command === 'never') saved = await persist($, { enabled: false })
+      let preferences: Preferences
+      if (command === 'model') preferences = await persist($, { model: rest.join(' ') })
+      else if (command === 'off' || command === 'never') preferences = await persist($, { enabled: false })
       else if (command === 'full' || command === 'subagent') {
         if (rest.length) throw new Error('Choose a model with /ollama model MODEL. Use /ollama full or /ollama subagent to switch modes.')
-        saved = await persist($, { mode: command, enabled: true })
-      } else if (command !== 'status') return { text: 'Use /ollama model [MODEL], /ollama full, /ollama subagent, /ollama off, or /ollama status.', isTextDisplayOnly: true }
-      if (command !== 'status' && await $.env.get('CLAUDE_CODE_ENTRYPOINT') === 'claude-desktop') {
-        return {}
-      }
-      const preferences = saved ?? await getPreferences($)
+        preferences = await persist($, { mode: command, enabled: true })
+      } else return { text: 'Use /ollama model [MODEL], /ollama full, /ollama subagent, or /ollama off.', isTextDisplayOnly: true }
+      if (await $.env.get('CLAUDE_CODE_ENTRYPOINT') === 'claude-desktop') return {}
       if (command === 'model') return { text: `Ollama model · ${preferences.model}`, isTextDisplayOnly: true }
       if (!preferences.enabled) return { text: 'Ollama off · Claude runs this chat and its subagents.', isTextDisplayOnly: true }
       return { text: `Ollama · ${modeLabels[preferences.mode]} · ${preferences.model}`, isTextDisplayOnly: true }

@@ -82,7 +82,7 @@ async function readPreferences($: EngineInterface, sessionId: string): Promise<P
   return owner === sessionId ? loadPreferences($, owner) : copyPreferences($, sessionId, owner)
 }
 
-// Redraws reuse the most recent durable read. Status, prompts and new runs
+// Redraws reuse the most recent durable read. Prompts and new runs
 // always read the store, including changes made by another Claude process.
 let latest: { owner: string; preferences: Preferences } | undefined
 export let preferenceRevision = 0
@@ -128,7 +128,7 @@ function forSession(current: ViewState, owner: string): ViewState {
   // Adopt an older activation's view once. A different chat always starts
   // compact, without an editor or notice left open by the previous chat.
   return { ...current, owner, ...(current.owner === undefined ? {} : {
-    settingsOpen: false, openMenu: null, notice: '', modelWindow: undefined,
+    settingsOpen: false, openMenu: null, notice: '', modelWindow: undefined, routingWarning: undefined,
   }) }
 }
 

@@ -8,6 +8,8 @@ import { desktopEffort } from './native-effort'
 
 export type UIState = ViewState
 
+const HELD_OFF = 'Claude answered instead of Ollama because your organization hasn’t approved this plugin. Ask an administrator to enable it in managed settings.'
+
 export type UIActions = {
   setMode: (mode: Mode | 'never') => Promise<void>
   setModel: (model: string) => Promise<void>
@@ -117,6 +119,7 @@ export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>
   const modelId = !preferences.enabled ? '' : native ? await $.session.model().catch(() => '') : model
   const summary = preferences.enabled ? displayName(native && modelId === 'default' ? '' : modelId) : ''
   const notice = state.notice || (preferences.enabled || state.settingsOpen ? state.connectionIssue : undefined)
+  const warning = state.routingWarning
   const mainEffort = !native ? currentEffort : isDesktop && modelId && modelId !== 'default'
     ? await desktopEffort($, modelId).catch(() => undefined) : undefined
   const summaryEffort = mainEffort === 'on' || mainEffort === 'off'
@@ -146,6 +149,9 @@ export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>
           </Button>
         )}
       </Box>
+      {preferences.enabled && warning?.model === model && (!native || warning.worker) ? (
+        <Text key="held-off" color="warning">{HELD_OFF}</Text>
+      ) : null}
       {notice ? <Text key="notice">{notice}</Text> : null}
       {state.settingsOpen ? (
         <Box key="settings-panel" flexDirection="column" paddingTop={isDesktop ? 'md' : undefined} rowGap={settingsGap}>

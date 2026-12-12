@@ -43,7 +43,6 @@ Enter these in an interactive Claude Code session with the mod loaded.
 /ollama full              Use Ollama for the conversation and its subagents
 /ollama subagent          Use Ollama for subagents only
 /ollama off               Select Off and keep the saved Ollama model
-/ollama status            Show the current routing setup
 ```
 
 Ask Claude to use subagents normally. The plugin applies your selection to native Agent calls.
@@ -56,9 +55,11 @@ Claude-owned streams expose no body text, so their `responseBody` is `null`; the
 
 ## Approve Ollama in managed settings
 
-When Claude Code's organization guard (`cc-plugin-sec-default`) is active, the Ollama plugin must be organization-managed to route model requests.
+The bar shows **Claude answered instead of Ollama** when a chat or subagent expected to use Ollama gets an answer without a matching Ollama request. The warning clears after a successful Ollama turn.
 
-Ask an administrator to merge both entries below into Claude Code's managed settings. They declare the official Ollama marketplace and enable `ollama@ollama`. Claude Code verifies that the installed plugin comes from the declared marketplace.
+One possible cause is Claude Code's organization guard (`cc-plugin-sec-default`). When the guard is active, only [organization-managed mods](https://code.claude.com/docs/en/plugins/mods/admin#install-your-organizations-mods-and-set-the-order) can route model requests. For a small Enterprise pilot, an administrator can copy the existing policy into a [group configuration](https://code.claude.com/docs/en/server-managed-settings#give-groups-different-settings) and enable Ollama for that group alone.
+
+Ask an administrator to merge these entries into Claude Code's managed settings, keeping existing plugins and their order. This declares the Ollama marketplace, enables `ollama@ollama`, and loads it after user mods.
 
 ```json
 {
@@ -72,11 +73,18 @@ Ask an administrator to merge both entries below into Claude Code's managed sett
   },
   "enabledPlugins": {
     "ollama@ollama": true
-  }
+  },
+  "appendPlugins": ["ollama@ollama"]
 }
 ```
 
-After the managed plugin loads, start a new Code chat in Claude Desktop. Choose your model with `/ollama model MODEL`, then run `/ollama full`. Confirm **Full** with `/ollama status`. Send a prompt and check for a reply. If the request fails, the mod shows the error in the chat.
+If your organization already uses a [marketplace allowlist](https://code.claude.com/docs/en/plugins/org#allowlist-with-strictknownmarketplaces), ask the administrator to append this GitHub repository to the existing `strictKnownMarketplaces` array. The allowlist controls installation. Routing still requires the managed settings above.
+
+```json
+{ "source": "github", "repo": "ollama/ollama-claude-mod" }
+```
+
+After the managed plugin loads, start a new Claude Code chat. Choose your model with `/ollama model MODEL`, then run `/ollama full`. Send a test prompt without sensitive data and check the Ollama server logs for a matching `POST /v1/messages` request.
 
 ## Uninstall
 

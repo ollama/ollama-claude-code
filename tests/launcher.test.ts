@@ -27,7 +27,7 @@ for (const [name, host, provider] of [
     })
 
     await $.session.start({ cwd: '/project', surface: 'terminal', isInteractive: true })
-    expect((await $.command.run({ command: 'ollama', args: 'status', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })).text).toBe('host command handler')
+    expect((await $.command.run({ command: 'ollama', args: 'full', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })).text).toBe('host command handler')
     expect((await $.prompt.compose(prompt)).sections).toEqual(sections)
     await $.prompt.submit({ text: 'hello', wait: false, origin: { kind: 'composer' }, context: ['launcher context'] })
     expect(context).toEqual(['launcher context'])

@@ -34,6 +34,8 @@ type Run = {
   worker?: boolean
   accepted: boolean
   requestId?: string
+  routing?: 'confirmed' | 'missed'
+  previousWarningTurn?: string
   retired?: boolean
   workflow?: boolean
   forked?: boolean
@@ -179,8 +181,11 @@ async function snapshot($: EngineInterface, stepModel: string, worker: boolean):
   const effort = worker ? preferences.subagentEffort : preferences.fullEffort
   const view = await readView($).catch(() => undefined)
   if (!noticeRevisions.has(sessionId)) noticeRevisions.set(sessionId, ++noticeSequence)
-  const run: Run = { sessionId, stepModel, model, effort, failed: false, accepted: false, worker, previousNotice: view?.notice,
-    previousConnectionIssue: view?.connectionIssue, noticeRevision: noticeRevisions.get(sessionId) }
+  const run: Run = {
+    sessionId, stepModel, model, effort, failed: false, accepted: false, worker,
+    previousNotice: view?.notice, previousConnectionIssue: view?.connectionIssue,
+    previousWarningTurn: view?.routingWarning?.turnId, noticeRevision: noticeRevisions.get(sessionId),
+  }
   if (model) {
     try {
       run.connection = { ...await getConnection($) }
@@ -264,6 +269,7 @@ export async function* executionStep($: Parameters<Hook<'turn.step'>>[0], e: Par
   }
   if (!run && e.agentId) run = await adoptWorker($, e.agentId, e.model)
   if (!run) return yield* next(e)
+  if (run.turnId !== e.turnId) run.routing = undefined
   run.turnId = e.turnId
   // A fallback can change the host's model between steps of the same turn.
   run.stepModel = e.model
@@ -273,7 +279,12 @@ export async function* executionStep($: Parameters<Hook<'turn.step'>>[0], e: Par
   inFlight.set(loop, run)
   try {
     // The host owns the stream. Replaying it could repeat a tool call.
-    return yield* next(e)
+    const result = yield* next(e)
+    // The host can answer without exposing its model request to this mod.
+    // Only a request accepted for this turn counts, even across tool steps.
+    if (run.accepted) run.routing = 'confirmed'
+    else if (result.stopReason && !next.signal?.aborted) run.routing ??= 'missed'
+    return result
   } catch (error) {
     if (run.accepted && !run.failed && !next.signal?.aborted) await fail($, run, 'stream', 'The response was interrupted before it finished.')
     throw error
@@ -307,6 +318,21 @@ export async function executionCompact($: Parameters<Hook<'session.compact'>>[0]
   }
 }
 
+async function updateRoutingWarning($: EngineInterface, run: Run, current: () => boolean) {
+  const { turnId, model, routing, previousWarningTurn } = run
+  if (!model || !turnId || run.failed || !routing || (routing === 'confirmed' && !previousWarningTurn)) return
+  await updateView($, state => {
+    const { preferences } = state
+    if (!current() || state.owner !== run.sessionId || noticeRevisions.get(run.sessionId) !== run.noticeRevision ||
+        (state.endpoint && state.endpoint !== run.connection?.base) ||
+        !preferences.enabled || preferences.model !== model || (!run.worker && preferences.mode !== 'full')) return state
+    // A successful turn can clear only the warning it saw when it started.
+    if (routing === 'confirmed' && state.routingWarning?.turnId !== previousWarningTurn) return state
+    const routingWarning = routing === 'missed' ? { turnId, model, worker: Boolean(run.worker) } : undefined
+    return { ...state, routingWarning }
+  }).catch(() => undefined)
+}
+
 export async function executionComplete($: Parameters<Hook<'turn.complete'>>[0], e: Parameters<Hook<'turn.complete'>>[1], next: Parameters<Hook<'turn.complete'>>[2]) {
   const agent = e.agentId
   const run = agent ? agents.get(agent) : turns.get(e.turnId)
@@ -325,6 +351,7 @@ export async function executionComplete($: Parameters<Hook<'turn.complete'>>[0],
     }
     const result = await next(e)
     completed = true
+    if (e.reason === 'answer' && !e.isAborted && current()) await updateRoutingWarning($, run, current)
     return result
   } finally {
     if (agent && current()) {
