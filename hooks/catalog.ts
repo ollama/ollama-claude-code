@@ -2,8 +2,6 @@ import type { OllamaModel } from '../types'
 
 export const CLOUD_CATALOG = 'https://ollama.com/api/tags'
 
-export type PickerRow = { model: string; label: string; description: string }
-
 const families: Record<string, string> = { clef: 'clef', deepseek: 'DeepSeek', glm: 'GLM', 'gpt-oss': 'GPT-OSS', mimo: 'MiMo', minimax: 'MiniMax' }
 
 export function displayName(model: string, showLatest = false): string {
@@ -61,10 +59,6 @@ export function modelChoices<T extends Pick<OllamaModel, 'name' | 'isCloud' | 'i
     const retained = group.filter(model => selectedNames.has(model.name))
     return retained.length ? retained : [group.reduce((a, b) => a.name.length <= b.name.length ? a : b)]
   }).sort(compareModels)
-}
-
-export function modelRow(model: Pick<OllamaModel, 'name' | 'isCloud'>): PickerRow {
-  return { model: model.name, label: `Ollama · ${modelLabel(model)}`, description: model.isCloud ? 'Ollama Cloud' : 'Local Ollama' }
 }
 
 export function cloudModels(text: string): OllamaModel[] {

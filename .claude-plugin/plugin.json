@@ -5,13 +5,5 @@
   "types": "./types/index.d.ts",
   "author": {
     "name": "Ollama"
-  },
-  "userConfig": {
-    "modelCatalog": {
-      "type": "string",
-      "title": "Ollama model catalog",
-      "description": "Internal catalog used to identify Ollama model selections.",
-      "default": "[]"
-    }
   }
 }

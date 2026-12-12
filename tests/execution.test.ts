@@ -1,10 +1,9 @@
 import { expect, test } from 'claude-code/testing'
-import type { EngineInterface, Hook, TurnUsage } from 'claude-code'
+import type { EngineInterface, Hook } from 'claude-code'
 import { savePreference, type Preferences } from '../hooks/settings'
 import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, forgetChat, moveLegacyTemplates, recordResponse } from '../hooks/execution'
 import { readView, updateView } from '../hooks/runtime'
 import { flushTemplates, loadTemplate } from '../hooks/templates'
-import { readActivity, resetActivity } from '../hooks/activity'
 
 // Direct hook fixtures exercise the local routing decisions. They do not claim
 // to simulate native transport, permissions or the host's streaming reader.
@@ -18,6 +17,7 @@ function fixture(mode: Preferences['mode'] = 'full', reporting = false) {
   let sessionModel = 'claude-native'
   const preferences: Preferences = { enabled: true, mode, model: 'ollama-model' }
   const stored = new Map<string, unknown>([[`preferences:${id}`, { version: 1, value: preferences }]])
+  const stateWrites: string[] = []
   const states = new Map<string, { value: unknown; version: number }>()
   const logs: { text: string; to: string }[] = []
   const files = new Map<string, string>()
@@ -42,6 +42,7 @@ function fixture(mode: Preferences['mode'] = 'full', reporting = false) {
     state: {
       get: async (ref: { key: string }) => states.get(ref.key) ?? { value: ref.key === 'view' ? { shape: 'view-v2', value: { preferences, models: [], connected: true, endpoint: '', settingsOpen: false, notice: '' } } : undefined, version: 0 },
       set: async (ref: { key: string }, value: unknown) => {
+        stateWrites.push(ref.key)
         if (!reporting) throw new Error('Optional UI unavailable')
         const version = (states.get(ref.key)?.version ?? 0) + 1
         states.set(ref.key, { value, version })
@@ -59,11 +60,11 @@ function fixture(mode: Preferences['mode'] = 'full', reporting = false) {
     url: 'https://api.anthropic.com/v1/messages',
     init: { method: 'POST', headers: { authorization: 'native-secret', 'x-api-key': 'native-key', ...(agentId ? { 'x-claude-code-agent-id': agentId } : {}) }, body: JSON.stringify({ model, system: [{ type: 'text', text: 'x-anthropic-billing-header: test' }], messages: [{ role: 'user', content: 'hello' }], tools: [{ type: 'custom', name: 'Read', input_schema: {} }] }) },
   })
-  async function step(turnId: string, nativeModel: string, action: (model: string) => Promise<void>, agentId?: string, index = 0, usage?: TurnUsage) {
+  async function step(turnId: string, nativeModel: string, action: (model: string) => Promise<void>, agentId?: string, index = 0) {
     const downstream = async function* (e: { model: string }) {
       await action(e.model)
       yield { kind: 'text', index: 0, text: 'done' }
-      return { turnId, index, answer: 'done', toolUses: [], stopReason: 'end_turn' as const, usage }
+      return { turnId, index, answer: 'done', toolUses: [], stopReason: 'end_turn' as const }
     }
     const stream = executionStep(engine, { turnId, index, model: nativeModel, messageCount: 1, ...(agentId ? { agentId } : {}) }, downstream as unknown as Parameters<Hook<'turn.step'>>[2])
     for await (const _chunk of stream) { /* drain */ }
@@ -75,47 +76,8 @@ function fixture(mode: Preferences['mode'] = 'full', reporting = false) {
     const text = slot === undefined ? undefined : files.get(`/plugin-data/request-templates/${slot}.json`)
     return text === undefined ? undefined : JSON.parse(text)
   }
-  return { id, engine, preferences, store, stored, files, writes, savedTemplate, controller, sent, transport, request, step, logs, setSessionId: (value: string) => { sessionId = value }, setSessionModel: (value: string) => { sessionModel = value } }
+  return { id, engine, preferences, stateWrites, store, stored, files, writes, savedTemplate, controller, sent, transport, request, step, logs, setSessionId: (value: string) => { sessionId = value }, setSessionModel: (value: string) => { sessionModel = value } }
 }
-
-test('Ollama totals combine completed main and subagent requests, include cached input, and exclude native fallback', async () => {
-  const f = fixture('full', true)
-  const usage = { model: 'ollama-model', input_tokens: 100, cache_read_input_tokens: 50, cache_creation_input_tokens: 25, output_tokens: 9 }
-  await f.step(f.id, 'claude-native', async model => { await executionFetch(f.engine, f.request(model), f.transport) }, undefined, 0, usage)
-  await f.step(f.id, 'claude-native', async model => { await executionFetch(f.engine, f.request(model), f.transport) }, undefined, 1,
-    { ...usage, input_tokens: 40, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 })
-  expect((await readActivity(f.engine)).ollama).toEqual({ requests: 2, inputTokens: 215, outputTokens: 18 })
-
-  f.preferences.mode = 'subagent'
-  const agentId = `${f.id}-worker`
-  await executionSpawn(f.engine, { parentModel: 'claude-native', prompt: 'Work', description: 'Work', subagentType: 'Explore' } as Parameters<Hook<'agent.spawn'>>[1],
-    (async () => ({ agentId, model: 'claude-native' })) as unknown as Parameters<Hook<'agent.spawn'>>[2])
-  await f.step(`${f.id}-child`, 'claude-native', async model => { await executionFetch(f.engine, f.request(model, agentId), f.transport) }, agentId, 0,
-    { ...usage, model: 'ollama-model', input_tokens: 20, cache_read_input_tokens: 10, cache_creation_input_tokens: 0 })
-  await f.step(`${f.id}-native`, 'claude-native', async model => { await executionFetch(f.engine, f.request(model), f.transport) }, undefined, 0, usage)
-
-  f.preferences.mode = 'full'
-  const fallback = Object.assign(async (e: FetchInput) => e.url.startsWith('https://api.anthropic.com') ? ok : { value: { ...ok.value, status: 503, ok: false } },
-    { signal: f.controller.signal, origin: { plugin: 'engine', tier: 'core' } }) as unknown as FetchNext
-  await f.step(`${f.id}-fallback`, 'claude-native', async model => { await executionFetch(f.engine, f.request(model), fallback) }, undefined, 0, usage)
-  expect((await readActivity(f.engine)).ollama).toEqual({ requests: 3, inputTokens: 245, outputTokens: 27 })
-  await resetActivity(f.engine, f.id)
-  expect((await readActivity(f.engine)).ollama).toBeUndefined()
-})
-
-test('routed main activity uses the Ollama model default even when Claude requests a different effort', async () => {
-  const f = fixture('full', true)
-  f.engine.http.fetch = async () => ({ status: 200, ok: true, headers: {}, text: JSON.stringify({ capabilities: ['tools'], thinking: { values: ['low', 'max'], default: 'max' } }) })
-  const turnId = f.id
-  const next = async function* (e: { model: string }) {
-    await executionFetch(f.engine, f.request(e.model), f.transport)
-    yield { kind: 'text', index: 0, text: 'done' }
-    return { turnId, index: 0, answer: 'done', toolUses: [], stopReason: 'end_turn' }
-  }
-  const stream = executionStep(f.engine, { turnId, index: 0, model: 'claude-native', effort: 'medium', messageCount: 1 }, next as unknown as Parameters<Hook<'turn.step'>>[2])
-  for await (const _chunk of stream) { /* drain */ }
-  expect((await readActivity(f.engine)).main?.effort).toBe('max')
-})
 
 test('Full preserves the host step and applies Ollama model and effort to its HTTP request', async () => {
   const f = fixture('full', true)
@@ -133,37 +95,29 @@ test('Full preserves the host step and applies Ollama model and effort to its HT
   expect(f.sent).toHaveLength(1)
   expect(f.sent[0]?.url).toBe('http://127.0.0.1:11434/v1/messages')
   expect(JSON.parse(String(f.sent[0]?.init?.body))).toMatchObject({ model: 'ollama-model', output_config: { effort: 'low' } })
-  expect((await readActivity(f.engine)).main).toMatchObject({ model: 'ollama-model', effort: 'low' })
 })
 
-test('a thinking-only Ollama response counts its reported output once in both tok/s and chat totals', async () => {
+test('routed steps pass the host stream and result through without tracking activity', async () => {
   const f = fixture('full', true)
-  let now = 0
-  const engine = { ...f.engine, clock: { ...f.engine.clock, now: async () => now } }
-  const turnId = f.id
-  const usage: TurnUsage = { model: 'ollama-model', input_tokens: 42, output_tokens: 16, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
-  const next = async function* (e: { model: string }) {
-    await executionFetch(engine, f.request(e.model), f.transport)
-    now = 10000
-    yield { kind: 'engine', ref: 1 }
-    yield { kind: 'text', index: 0, text: '' }
-    now += 3000
-    yield { kind: 'thinking', index: 0, text: 'Working it out' }
-    now += 2000
-    yield { kind: 'stop', stopReason: 'max_tokens', usage }
-    return { turnId, index: 0, answer: '', toolUses: [], stopReason: 'max_tokens', usage }
+  const chunks = [{ kind: 'thinking', index: 0, text: 'Working' }, { kind: 'text', index: 1, text: 'Done' }]
+  const result = { turnId: f.id, index: 0, answer: 'Done', toolUses: [], stopReason: 'end_turn', usage: { output_tokens: 8 } }
+  const next = async function* () {
+    await executionFetch(f.engine, f.request('claude-native'), f.transport)
+    yield* chunks
+    return result
   }
-  const stream = executionStep(engine, { turnId, index: 0, model: 'claude-native', messageCount: 1 }, next as unknown as Parameters<Hook<'turn.step'>>[2])
-  for await (const _chunk of stream) { /* drain */ }
-  const activity = await readActivity(engine)
-  expect(activity.main).toMatchObject({ tokens: 16, tokensPerSecond: 8 })
-  expect(activity.ollama).toEqual({ requests: 1, inputTokens: 42, outputTokens: 16 })
+  const stream = executionStep(f.engine, { turnId: f.id, index: 0, model: 'claude-native', messageCount: 1 }, next as unknown as Parameters<Hook<'turn.step'>>[2])
+  for (const chunk of chunks) expect((await stream.next()).value).toEqual(chunk)
+  expect(await stream.next()).toEqual({ done: true, value: result })
+  expect(f.stateWrites).not.toContain('activity')
 })
 
-test('interrupted responses do not count as completed requests and missing usage never becomes a zero-token total', async () => {
+test('interrupted streams preserve the original error and never replay', async () => {
   const f = fixture('full', true)
-  const transport = Object.assign(async () => ({ value: { ...ok.value, headers: { 'X-Request-ID': 'interrupted-request' }, text: '', isStreaming: true as const } }),
-    { signal: f.controller.signal, origin: { plugin: 'engine', tier: 'core' } }) as unknown as FetchNext
+  const transport = Object.assign(async (input: FetchInput) => {
+    f.sent.push(input)
+    return { value: { ...ok.value, headers: { 'X-Request-ID': 'interrupted-request' }, text: '', isStreaming: true as const } }
+  }, { signal: f.controller.signal, origin: { plugin: 'engine', tier: 'core' } }) as unknown as FetchNext
   const error = new Error('Interrupted stream')
   let caught: unknown
   try {
@@ -174,9 +128,8 @@ test('interrupted responses do not count as completed requests and missing usage
   } catch (failure) { caught = failure }
   expect(caught).toBe(error)
   expect(JSON.parse(f.logs.find(log => log.to === 'debug')!.text.replace('Ollama failure: ', ''))).toEqual({ requestId: 'interrupted-request', responseBody: null })
-  expect((await readActivity(f.engine)).ollama).toBeUndefined()
-  await f.step(`${f.id}-missing`, 'claude-native', async model => { await executionFetch(f.engine, f.request(model), f.transport) })
-  expect((await readActivity(f.engine)).ollama).toEqual({ requests: 1, inputTokens: undefined, outputTokens: undefined })
+  expect(f.sent).toHaveLength(1)
+  expect((await readView(f.engine)).notice).toContain('interrupted')
 })
 
 test('HTTP failures stop routed requests, retain Ollama selection, and never replay on Claude', async () => {
@@ -189,13 +142,13 @@ test('HTTP failures stop routed requests, retain Ollama selection, and never rep
     await f.step(f.id, 'claude-original', async model => {
       const result = await executionFetch(f.engine, f.request(model), next)
       expect(result.deny?.includes(`HTTP ${status}`)).toBe(true)
-      expect(result.deny?.includes('/model')).toBe(true)
+      expect(result.deny?.includes('/ollama model')).toBe(true)
       const retry = await executionFetch(f.engine, f.request('claude-original'), next)
       expect(retry).toEqual(result)
     })
     await f.step(f.id, 'claude-original', async model => {
       expect(model).toBe('claude-original')
-      expect((await executionFetch(f.engine, f.request(model), next)).deny?.includes('/model')).toBe(true)
+      expect((await executionFetch(f.engine, f.request(model), next)).deny?.includes('/ollama model')).toBe(true)
     }, undefined, 1)
     expect(f.sent.length).toBe(1)
     expect(f.sent[0]?.url).toBe('http://127.0.0.1:11434/v1/messages')
@@ -282,7 +235,6 @@ for (const mode of ['full', 'subagent'] as const) {
   test(`${mode}: a forked skill with no agent.spawn or agent id header routes its steps to Ollama`, async () => {
     const f = fixture(mode, true)
     const agentId = `${f.id}-forked-skill`
-    Object.assign(f.engine, { agent: { list: async () => [{ id: agentId, description: '/code-review  https://github.com/org/repo/pull/1' }] } })
     for (const index of [0, 1]) {
       await f.step(`${f.id}-fork`, 'claude-native', async model => {
         expect(model).toBe('claude-native')
@@ -291,14 +243,11 @@ for (const mode of ['full', 'subagent'] as const) {
     }
     expect(f.sent.map(request => request.url)).toEqual(['http://127.0.0.1:11434/v1/messages', 'http://127.0.0.1:11434/v1/messages'])
     expect(f.sent.map(request => JSON.parse(String(request.init?.body)).model)).toEqual(['ollama-model', 'ollama-model'])
-    expect((await readActivity(f.engine)).subagents).toMatchObject([{ id: agentId, task: '/code-review https://github.com/org/repo/pull/1', running: true }])
 
     await executionComplete(f.engine, { agentId, turnId: `${f.id}-fork`, answer: 'done', durationMs: 1, isAborted: false, reason: 'answer' },
       (async () => ({ text: 'done' })) as unknown as Parameters<Hook<'turn.complete'>>[2])
-    expect((await readActivity(f.engine)).subagents).toMatchObject([{ id: agentId, running: false, failed: false }])
     await executionFetch(f.engine, forkRequest(f, 'claude-native'), f.transport)
     expect(JSON.parse(String(f.sent[2]?.init?.body)).model).toBe('claude-native')
-    await resetActivity(f.engine, f.id)
   })
 }
 
@@ -391,7 +340,6 @@ test('a late worker completion cannot end a replacement turn or delete its templ
     await flushTemplates()
     expect(JSON.parse(String(f.sent[0]?.init?.body)).model).toBe('replacement')
     expect(f.savedTemplate(agentId)).toBeDefined()
-    expect((await readActivity(f.engine)).subagents[0]?.running).toBe(true)
     await finish(replacement)
     await flushTemplates()
     expect(f.savedTemplate(agentId)).toBeUndefined()
@@ -589,7 +537,7 @@ test('ordinary and workflow workers continue from their own replies when the tra
       const denied = await continued(model, [stale])
       expect(denied.deny).toContain('could not be matched')
       expect(denied.deny).toContain(workflow ? 'Rerun the workflow.' : 'Rerun this subagent.')
-      expect(denied.deny).not.toContain('/model')
+      expect(denied.deny).not.toContain('/ollama model')
     }, agentId, 2)
   }))
   expect(f.sent).toHaveLength(4)
@@ -615,7 +563,7 @@ test('a missing main reply stays visible and gives recovery advice for the conve
     const body = { model, thread: { type: 'continue' }, messages: [{ role: 'user', content: 'continue' }] }
     const denied = await executionFetch(f.engine, { ...request, init: { ...request.init, body: JSON.stringify(body) } }, f.transport)
     expect(denied.deny).toContain('Start a new conversation.')
-    expect(denied.deny).not.toContain('/model')
+    expect(denied.deny).not.toContain('/ollama model')
   }, undefined, 1)
   expect(f.sent).toHaveLength(1)
   expect((await readView(f.engine)).notice).toContain('The previous assistant response is unavailable.')
@@ -838,15 +786,14 @@ test('a new chat never reuses another chat main-loop system and tools', async ()
 })
 
 
-test('a prior chat background worker does not report into the newly selected chat', async () => {
+test('a captured worker needs no activity state before or after a chat switch', async () => {
   const f = fixture('subagent')
   const agentId = `${f.id}-background`
   await executionSpawn(f.engine, { model: 'claude-worker', parentModel: 'claude-main', prompt: 'task', description: 'task', subagentType: 'Explore', tool_use_id: 'tool', provider: { plugin: 'engine', tier: 'core' } } as Parameters<Hook<'agent.spawn'>>[1], (async () => ({ model: 'claude-worker', agentId })) as unknown as Parameters<Hook<'agent.spawn'>>[2])
   let reportAttempts = 0
   Object.defineProperty(f.engine, 'state', { get: () => { reportAttempts++; throw new Error('Optional UI unavailable') } })
   await f.step(`${f.id}-worker`, 'claude-worker', async () => {}, agentId)
-  expect(reportAttempts > 0).toBe(true)
-  reportAttempts = 0
+  expect(reportAttempts).toBe(0)
   f.setSessionId(`${f.id}-new-chat`)
   await f.step(`${f.id}-worker`, 'claude-worker', async model => { expect(model).toBe('claude-worker') }, agentId, 1)
   expect(reportAttempts).toBe(0)
@@ -1346,7 +1293,6 @@ async function compact(f: ReturnType<typeof fixture>, input: Omit<CompactInput, 
 for (const trigger of ['manual', 'auto'] as const) {
   test(`${trigger} compaction between turns sends the summary request to Ollama`, async () => {
     const f = fixture('full', true)
-    await resetActivity(f.engine, f.id)
     f.setSessionModel('ollama-model')
     const { result, fetched } = await compact(f, { trigger }, () => executionFetch(f.engine, compactionRequest(f.request('ollama-model')), f.transport))
     expect(fetched?.deny).toBeUndefined()
@@ -1354,7 +1300,6 @@ for (const trigger of ['manual', 'auto'] as const) {
     expect(f.sent).toHaveLength(1)
     expect(f.sent[0]?.url).toBe('http://127.0.0.1:11434/v1/messages')
     expect(JSON.parse(String(f.sent[0]?.init?.body)).model).toBe('ollama-model')
-    expect((await readActivity(f.engine)).ollama).toEqual({ requests: 1, inputTokens: 70, outputTokens: 7 })
     expect((await executionFetch(f.engine, f.request('ollama-model'), f.transport)).deny).toBeDefined()
     expect(f.sent).toHaveLength(1)
   })
@@ -1430,7 +1375,7 @@ test('a failed Ollama call does not forward a literal default alias in a native 
   const next = Object.assign(async (e: FetchInput) => { f.sent.push(e); return { value: { ...ok.value, status: 503, ok: false } } }, { signal: f.controller.signal, origin: { plugin: 'engine', tier: 'core' } }) as unknown as FetchNext
   await f.step(f.id, 'ollama-model', async model => {
     const result = await executionFetch(f.engine, f.request(model), next)
-    expect(result.deny?.includes('/model') === true).toBe(true)
+    expect(result.deny?.includes('/ollama model') === true).toBe(true)
   })
   expect(f.sent.length).toBe(1)
   expect(f.sent[0]?.url).toBe('http://127.0.0.1:11434/v1/messages')
@@ -1609,7 +1554,7 @@ test('Ollama failures retain response bodies only in debug logs, with safe notic
       if (phase === 'restriction') body.tools.push({ type: 'web_search_20250305', name: 'web_search', allowed_domains: ['private.example'] })
       const result = await executionFetch(f.engine, { ...request, init: { ...request.init, body: JSON.stringify(body) } }, next)
       if (phase === 'connection' || phase === 'transport') expect(result.deny).toContain('Settings → Advanced')
-      else expect(result.deny).toContain('/model')
+      else expect(result.deny).toContain('/ollama model')
       if (phase === 'preparation' || phase === 'response') {
         expect(result.deny?.includes('HTTP 429')).toBe(true)
         expect(result.deny?.includes('Rate limit')).toBe(true)
@@ -1775,7 +1720,7 @@ test('unsupported threaded requests and malformed bodies never leak to native in
     await f.step(f.id, 'claude-original', async model => {
       const request = f.request(model)
       const result = await executionFetch(f.engine, { ...request, init: { ...request.init, body } }, f.transport)
-      expect(result.deny?.includes('/model')).toBe(true)
+      expect(result.deny?.includes('/ollama model')).toBe(true)
     })
     expect(f.sent.length).toBe(0)
   }
@@ -1810,7 +1755,7 @@ test('routed failures publish one safe model-specific notice while retaining the
     expect(notice.includes('ollama-model')).toBe(true)
     expect(notice.includes(phase)).toBe(true)
     if (phase === 'response') expect(notice.includes('HTTP 404')).toBe(true)
-    expect(notice.includes('/model')).toBe(true)
+    expect(notice.includes('/ollama model')).toBe(true)
     expect(notice.includes('secret')).toBe(false)
   }
 })

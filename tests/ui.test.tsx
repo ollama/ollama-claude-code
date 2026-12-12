@@ -37,16 +37,14 @@ function setup(on: On, initialState = initial, entrypoint?: string) {
   })
   on('session.id', () => ({ value: sessionId }))
   on('env.get', (_, e) => ({ value: e.name === 'CLAUDE_CODE_ENTRYPOINT' ? entrypoint : undefined }))
-  on('config.list', () => ({ value: [{ key: 'ollama.modelCatalog', label: 'Model catalog', kind: 'text' as const, value: '[]', provider: { plugin: 'ollama', tier: 'user' as const }, isLocked: false }] }))
+  on('config.list', () => ({ value: [] }))
   on('state.get', async (_, e, next) => {
     const result = await next(e)
-    if (e.key === 'activity' && state.activity) return { value: { value: { shape: 'activity-v1', value: state.activity }, version: result.value?.version ?? 0 } }
     return e.key === 'view' ? { value: { value: { shape: 'view-v2', value: state }, version: result.value?.version ?? 0 } } : result
   })
   on('state.set', async (_, e, next) => {
     const result = await next(e)
     if (e.key === 'view' && result.value?.isSet) state = structuredClone(e.value.value)
-    if (e.key === 'activity' && result.value?.isSet) state.activity = structuredClone(e.value.value)
     return result
   })
   on('store.get', async (_, e) => {
@@ -83,7 +81,9 @@ test('CLI startup and Ollama preferences leave native model commands to the user
   on('classic.SessionStart', () => ({}))
   on('session.model', () => ({ value: 'claude-sonnet-4-6' }))
   on('settings.read', () => ({ value: {} }))
-  on('config.set', (_, e) => ({ value: e.value }))
+  const configWrites: string[] = []
+  on('config.set', (_, e) => { configWrites.push(e.key); return { value: e.value } })
+  on('classic.PostModelSwitch', () => ({}))
   on('command.run', { command: 'model' }, (_, e) => {
     commands.push(e.args)
     return { text: 'Native model command' }
@@ -103,9 +103,25 @@ test('CLI startup and Ollama preferences leave native model commands to the user
   const manual = await $.command.run({ ...terminal, command: 'model', args: 'claude-sonnet-4-6' })
   expect(manual.text).toBe('Native model command')
   expect(commands).toEqual(['claude-sonnet-4-6'])
+  await $.classic.PostModelSwitch({ session_id: sessionId, from_model: 'claude-opus', to_model: 'claude-sonnet-4-6',
+    requested_model: 'claude-sonnet-4-6', source: 'picker' } as Parameters<typeof $.classic.PostModelSwitch>[0])
+  expect(f.state().preferences).toMatchObject({ enabled: true, mode: 'full', model: 'second' })
+  expect(configWrites).toEqual([])
+  expect(f.processes).toEqual([])
 })
 
-test('opening either picker shares cached discovery and refreshes native rows when it expires', async ($, on) => {
+test('only Claude’s plugin manager handles uninstalling', async ($, on) => {
+  const f = setup(on, initial, 'sdk-cli')
+  const result = await $.command.run({
+    command: 'ollama', args: 'uninstall', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 },
+  })
+  expect(result.text).toContain('/ollama status')
+  expect(result.text).not.toContain('uninstall')
+  expect(f.processes).toEqual([])
+  expect(f.writes).toEqual([])
+})
+
+test('only the Ollama picker refreshes discovery and it leaves native settings alone', async ($, on) => {
   const f = setup(on, { ...initial, endpoint: 'http://picker-refresh:11434' })
   let name = 'released-model'
   let requests = 0
@@ -120,23 +136,24 @@ test('opening either picker shares cached discovery and refreshes native rows wh
   on('command.run', { command: 'model' }, () => ({ text: '' }))
   const openNative = () => $.command.run({ command: 'model', args: '', origin: { kind: 'composer' } } as Parameters<typeof $.command.run>[0])
   await openNative()
-  expect(f.state().models.map(model => model.name)).toEqual(['released-model', 'released-model:cloud'])
-  expect(f.processes).toHaveLength(1)
-  expect(JSON.parse(f.processes[0]!.init!.stdin!).models).toEqual(f.state().models)
-  const before = requests
+  expect(requests).toBe(0)
+  expect(f.processes).toEqual([])
   const ui = await $.ui.mount({ plugin: 'ollama', surface: 'terminal', component: 'AbovePrompt', requestId: 'refresh', props })
   await ui.press({ key: 'settings' })
   await ui.press({ key: 'model' })
   await f.clock.settle()
   expect(await ui.find({ key: 'model-option-released-model' })).toBeDefined()
-  expect(requests).toBe(before)
-  expect(f.processes).toHaveLength(1)
+  const before = requests
+  expect(before).toBeGreaterThan(0)
   await f.clock.advance(300000)
   name = 'new-release'
   await openNative()
+  expect(requests).toBe(before)
+  await $.command.run({ command: 'ollama', args: 'model', origin: { kind: 'composer' } } as Parameters<typeof $.command.run>[0])
+  await f.clock.settle()
   expect(f.state().models.map(model => model.name)).toEqual(['new-release', 'new-release:cloud'])
-  expect(f.processes).toHaveLength(2)
-  expect(JSON.parse(f.processes[1]!.init!.stdin!).models).toEqual(f.state().models)
+  expect(f.processes).toEqual([])
+  expect(f.writes).not.toContain('model-catalog-v1')
   expect(f.values.has('preference-defaults-v1')).toBe(false)
   await ui.unmount()
 })
@@ -248,7 +265,7 @@ test('desktop settings align field labels and stack them when space is limited',
   })
   await ui.press({ key: 'advanced' })
   expect((await chevron('Collapse advanced settings'))?.source).toContain('M3 7.5 6 4.5 9 7.5')
-  const fields = ['Model', 'Effort', 'Context length', 'Ollama address', 'Response speed', 'Ollama usage']
+  const fields = ['Model', 'Effort', 'Context length', 'Ollama address']
   const rows = async () => (await ui.findAll({ type: 'Box' })).filter(row => fields.includes(row.key ?? ''))
   const wide = await rows()
   expect(wide.map(row => row.key)).toEqual(fields)
@@ -461,7 +478,6 @@ for (const surface of ['desktop', 'terminal'] as const) {
 
   test(`${surface}: settings open without saving preferences and close to a compact bar`, async ($, on) => {
     const { writes } = setup(on, { ...initial, modelWindow: { model: 'first', endpoint: initial.endpoint, effective: 16384, override: 16384, source: 'manual' },
-      activity: { owner: 'ui-test', hidden: false, subagents: [], ollama: { requests: 12, inputTokens: 84260, outputTokens: 1234 } },
     })
     const ui = await $.ui.mount({ plugin: 'ollama', surface, component: 'AbovePrompt', requestId: 'disclosure', props })
     expect(await ui.find({ key: 'settings-panel' })).toBeUndefined()
@@ -469,7 +485,8 @@ for (const surface of ['desktop', 'terminal'] as const) {
     expect(await ui.find({ key: 'actual-model' })).toBeUndefined()
     await ui.press({ key: 'settings' })
     await ui.press({ key: 'advanced' })
-    expect(await ui.find({ type: 'Text', text: '12 requests · 84,260 input tokens · 1,234 output tokens' })).toBeDefined()
+    expect(await ui.find({ key: 'ollama-usage' })).toBeUndefined()
+    expect(await ui.find({ key: 'show-response-speed' })).toBeUndefined()
     expect(await ui.find({ type: 'Text', text: 'Last response: last-model' })).toBeUndefined()
     expect(await ui.find({ type: 'Text', text: 'Ollama runs this chat and its subagents.' })).toBeUndefined()
     expect(await ui.find({ key: 'model' })).toBeDefined()
@@ -810,17 +827,16 @@ test('a saved limit equal to the current default can be released', async ($, on)
 })
 
 for (const surface of ['desktop', 'terminal'] as const) {
-  test(`${surface}: compact mode preserves power and hides stats from a different target`, async ($, on) => {
-    const fixture = setup(on, { ...initial, activity: {
-      owner: 'ui-test', hidden: false, subagents: [],
-      main: { target: 'first', model: 'deepseek-v4.1-flash:1017-cloud', tokens: 800, tokensPerSecond: 43.267, running: false },
-    } })
+  test(`${surface}: the compact control keeps its modes and ignores old reporting preferences`, async ($, on) => {
+    const fixture = setup(on)
     fixture.values.set('show-response-speed', true)
     on('session.model', () => ({ value: 'claude-opus-5-5' }))
     on('settings.read', () => ({ value: {} }))
     const ui = await $.ui.mount({ plugin: 'ollama', surface, component: 'AbovePrompt', requestId: 'compact-identity', props })
-    expect(await ui.find({ type: 'Text', text: 'DeepSeek v4.1 Flash (1017)' })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: '· 43.3 tok/s' })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: 'First' })).toBeDefined()
+    expect(await ui.find({ key: 'summary-speed' })).toBeUndefined()
+    expect(await ui.find({ key: 'subagents-toggle' })).toBeUndefined()
+    expect(fixture.reads).not.toContain('show-response-speed')
     expect(await ui.find({ key: 'enabled' })).toBeUndefined()
     if (surface === 'desktop') {
       expect((await ui.find({ key: 'compact-mode' }))?.props).toMatchObject({ label: '', value: 'full', options: expectedModes })
@@ -844,149 +860,6 @@ for (const surface of ['desktop', 'terminal'] as const) {
     else { await ui.press({ key: 'compact-mode' }); await ui.press({ key: 'compact-mode-option-never' }) }
     expect(await ui.find({ type: 'Text', text: 'Opus 5.5' })).toBeUndefined()
     expect(await ui.find({ type: 'Text', text: 'tok/s' })).toBeUndefined()
-    await ui.unmount()
-  })
-
-  test(`${surface}: response speed is opt-in and the setting persists across chats`, async ($, on) => {
-    const fixture = setup(on, { ...initial, preferences: { ...initial.preferences, enabled: false }, activity: {
-      owner: 'ui-test', hidden: false, subagents: [],
-      main: { target: '', model: 'claude-opus-5-5', effort: 'xhigh', tokens: 1200, tokensPerSecond: 32, running: false },
-    } })
-    const site = { plugin: 'ollama', surface, component: 'AbovePrompt', requestId: 'native-identity', props } as const
-    const ui = await $.ui.mount(site)
-    expect(await ui.find({ type: 'Text', text: 'Opus 5.5' })).toBeUndefined()
-    expect(await ui.find({ type: 'Text', text: 'Extra' })).toBeUndefined()
-    expect(await ui.find({ type: 'Text', text: 'tok/s' })).toBeUndefined()
-    await ui.press({ key: 'settings' })
-    await ui.press({ key: 'advanced' })
-    expect(await ui.find({ key: 'show-response-speed' })).toMatchObject({
-      type: 'Select', props: { value: 'off', options: [{ value: 'on', label: 'On' }, { value: 'off', label: 'Off' }] },
-    })
-    await ui.select({ key: 'show-response-speed', value: 'on' })
-    expect((await ui.find({ type: 'Text', text: '32 tok/s' }))?.text).toBe('32 tok/s')
-    expect(fixture.writes).toEqual(['show-response-speed'])
-    await ui.press({ key: 'settings' })
-    await ui.unmount()
-
-    fixture.session('another-chat')
-    const next = await $.ui.mount({ ...site, requestId: 'another-chat' })
-    await next.press({ key: 'settings' })
-    await next.press({ key: 'advanced' })
-    expect((await next.find({ key: 'show-response-speed' }))?.props.value).toBe('on')
-    const writesBeforeToggle = fixture.writes.length
-    await next.select({ key: 'show-response-speed', value: 'off' })
-    expect((await next.find({ key: 'show-response-speed' }))?.props.value).toBe('off')
-    expect(await next.find({ type: 'Text', text: '32 tok/s' })).toBeUndefined()
-    expect(fixture.values.get('show-response-speed')).toBe(false)
-    expect(fixture.writes.slice(writesBeforeToggle)).toEqual(['show-response-speed'])
-    await next.unmount()
-  })
-
-  test(`${surface}: completed agents can be inspected after the model, effort, and speed`, async ($, on) => {
-    const fixture = setup(on, { ...initial, activity: {
-      main: { target: 'first', model: 'first', tokens: 160, tokensPerSecond: 32, running: false },
-      owner: 'ui-test', hidden: true, subagents: Array.from({ length: 12 }, (_, i) => ({ id: String(i), model: 'second', task: `Task ${i}`, tokens: 12, running: false })),
-    } })
-    fixture.values.set('show-response-speed', true)
-    on('prompt.submit', (_, e) => ({ text: e.text }))
-    const ui = await $.ui.mount({ plugin: 'ollama', surface, component: 'AbovePrompt', requestId: 'finished-workers', props })
-    expect((await ui.find({ key: 'summary' }))?.children[0]).toMatchObject({
-      children: [
-        { type: 'Text', children: ['First'] },
-        { type: 'Text' },
-        { type: 'Text', children: ['· 32 tok/s'] },
-        { props: { key: surface === 'desktop' ? 'subagents-toggle-control' : 'subagents-toggle' } },
-      ],
-    })
-    const expectChevron = async (expanded: boolean) => {
-      const label = String((await ui.find({ key: 'subagents-toggle' }))?.props.label).trim()
-      if (surface === 'terminal') {
-        expect(label).toBe(`12 subagents ${expanded ? '˄' : '˅'}`)
-        return
-      }
-      expect(label).toBe('12 subagents')
-      const alt = `${expanded ? 'Collapse' : 'Expand'} subagent list`
-      const icon = (await ui.findAll({ type: 'Svg' })).find(node => node.props.alt === alt)
-      expect(icon?.props).toMatchObject({ width: 14, height: 14 })
-      expect(icon?.props.source).toContain(expanded ? 'M3 7.5 6 4.5 9 7.5' : 'M3 4.5 6 7.5 9 4.5')
-    }
-    await expectChevron(false)
-    if (surface === 'desktop') {
-      const activity = fixture.state().activity!
-      const allWorkers = activity.subagents
-      for (const count of [1, 5, allWorkers.length]) {
-        activity.subagents = allWorkers.slice(0, count)
-        await ui.redraw(props)
-        const control = await ui.find({ key: 'subagents-toggle-control' })
-        const label = `${count} ${count === 1 ? 'subagent' : 'subagents'}\u2003`
-        expect(control?.props.width).toBeUndefined()
-        expect(control).toMatchObject({
-          props: { flexDirection: 'column', alignItems: 'stretch' },
-          children: [
-            { type: 'Box', props: { height: 0, justifyContent: 'flex-end' } },
-            { type: 'Box', children: [{ type: 'Button', props: { key: 'subagents-toggle', label } }] },
-          ],
-        })
-      }
-    }
-    expect(await ui.find({ key: 'subagent-11' })).toBeUndefined()
-    await ui.press({ key: 'subagents-toggle' })
-    await expectChevron(true)
-    if (surface === 'desktop') {
-      expect(await ui.find({ type: 'Text', text: 'All done' })).toBeUndefined()
-      expect(await ui.find({ type: 'Text', text: '✓' })).toBeUndefined()
-      expect(await ui.find({ type: 'Text', text: '↳' })).toBeUndefined()
-    }
-    expect(await ui.find({ key: 'subagent-11' })).toBeDefined()
-    await $.prompt.submit({ text: 'Next question', wait: false, origin: { kind: 'composer' } })
-    expect(await ui.find({ key: 'subagents-toggle' })).toBeUndefined()
-    await ui.unmount()
-  })
-
-  test(`${surface}: subagent rows use confirmed tokens, prioritize running work, and expand without saving preferences`, async ($, on) => {
-    const fixture = setup(on, { ...initial, activity: {
-      owner: 'ui-test', hidden: false,
-      subagents: [
-        { id: 'old', model: 'first', task: 'Old task', tokens: 10, running: false },
-        { id: 'older', model: 'first', task: 'Older task', tokens: 20, running: false },
-        { id: 'done', model: 'claude-opus-5-5', task: 'Completed task', tokens: 1200, running: false },
-        { id: 'failed', model: 'first', task: 'Canceled task', tokens: 75, running: false, failed: true },
-        { id: 'running', model: 'second', task: 'Current task', tokens: 123, running: true },
-        { id: 'running2', model: 'first', task: 'Other current task', tokens: 0, running: true },
-      ],
-    } })
-    const ui = await $.ui.mount({ plugin: 'ollama', surface, component: 'AbovePrompt', requestId: 'agents', props })
-    expect((await ui.find({ key: 'summary' }))?.children[0]).toMatchObject({
-      children: [{ type: 'Text' }, { type: 'Text' }, { props: { key: surface === 'desktop' ? 'subagents-toggle-control' : 'subagents-toggle' } }],
-    })
-    expect(await ui.find({ key: 'subagent-old' })).toBeUndefined()
-    expect(await ui.find({ key: 'subagent-older' })).toBeUndefined()
-    expect(await ui.find({ key: 'subagent-done' })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: 'Opus 5.5' })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: '1.2k tokens' })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: '123 tokens' })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: '0 tokens' })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: 'Stopped' })).toBeDefined()
-    if (surface === 'desktop') {
-      expect(await ui.find({ type: 'Text', text: '2 running, 1 stopped' })).toBeUndefined()
-      expect(await ui.findAll({ type: 'Text', text: 'Running' })).toHaveLength(2)
-    } else {
-      expect(await ui.find({ type: 'Text', text: '✓' })).toBeDefined()
-      expect(await ui.find({ key: 'status-running' })).toBeUndefined()
-    }
-    expect(await ui.find({ type: 'Text', text: surface === 'desktop' ? '+2 more' : '+2 done' })).toBeDefined()
-    await ui.press({ key: 'subagents-toggle' })
-    expect(await ui.find({ key: 'subagent-running' })).toBeUndefined()
-    expect(await ui.find({ key: 'subagents-left' })).toBeUndefined()
-    expect(String((await ui.find({ key: 'subagents-toggle' }))?.props.label).trim()).toBe(surface === 'desktop' ? '6 subagents' : '6 subagents ˅')
-    if (surface === 'desktop') expect(await ui.find({ type: 'Text', text: '2 running, 1 stopped' })).toBeUndefined()
-    await ui.press({ key: 'subagents-toggle' })
-    expect(await ui.find({ key: 'subagent-running' })).toBeDefined()
-    expect(fixture.writes).toEqual([])
-    await ui.press({ key: 'settings' })
-    expect(await ui.find({ key: 'subagent-running' })).toBeDefined()
-    await ui.press({ key: 'subagents-toggle' })
-    expect(await ui.find({ key: 'subagent-running' })).toBeUndefined()
     await ui.unmount()
   })
 }
@@ -1119,17 +992,14 @@ test('Subagents shows the current session selection before a turn even with an o
 for (const surface of ['desktop', 'terminal'] as const) {
   test(`${surface}: narrow settings keep the close button and primary controls visible`, async ($, on) => {
     const failure = 'Ollama request failed. Choose another model and try again.'
-    const f = setup(on, { ...initial, notice: failure, preferences: { ...initial.preferences, mode: 'subagent' }, activity: {
-      owner: 'ui-test', hidden: false, subagents: [],
-      main: { target: '', model: 'claude-opus-5-5', effort: 'xhigh', tokens: 1200, tokensPerSecond: 32, running: true },
-    } })
+    const f = setup(on, { ...initial, notice: failure, preferences: { ...initial.preferences, mode: 'subagent' } })
+    on('session.model', () => ({ value: 'claude-opus-5-5' }))
     on('settings.read', () => ({ value: {} }))
     on('config.set', (_, e) => ({ value: e.value }))
     const ui = await $.ui.mount({ plugin: 'ollama', surface, component: 'AbovePrompt', requestId: `narrow-settings-${surface}`,
       props: { ...props, maxRows: 10, bodyColumns: 60 } })
     expect(await ui.find({ type: 'Text', text: 'Opus 5.5' })).toBeDefined()
-    expect((await ui.find({ type: 'Text', text: 'Extra' }))?.text).toBe('Extra')
-    expect(await ui.find({ type: 'Text', text: 'tok/s' })).toBeUndefined()
+    expect(await ui.find({ key: 'summary-speed' })).toBeUndefined()
     const openButton = await ui.find({ key: 'settings' })
     expect(String(openButton?.props.label).trim()).toBe('Open Ollama settings')
     expect(openButton?.props).toMatchObject({ plain: true, dimColor: true })
@@ -1165,43 +1035,13 @@ for (const surface of ['desktop', 'terminal'] as const) {
     await ui.press({ key: 'advanced' })
     expect(String((await ui.find({ key: 'advanced' }))?.props.label).trim()).toBe(surface === 'desktop' ? 'Advanced' : 'Advanced ˄')
     expect(await ui.find({ key: 'endpoint' })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: '0 requests · 0 input tokens · 0 output tokens' })).toBeDefined()
+    expect(await ui.find({ key: 'ollama-usage' })).toBeUndefined()
     await ui.press({ key: 'settings' })
     expect(await ui.find({ key: 'settings-panel' })).toBeUndefined()
     expect(await ui.find({ key: 'settings' })).toEqual(openButton)
     expect(f.state().notice).toBe(failure)
     expect(await ui.find({ type: 'Text', text: failure })).toBeDefined()
     expect(f.writes.filter(key => key.startsWith('preferences:') || key === 'preference-defaults-v1')).toEqual([])
-    await ui.unmount()
-  })
-
-  test(`${surface}: short activity area reserves space for overflow and keeps workers collapsible`, async ($, on) => {
-    const f = setup(on, { ...initial, activity: {
-      owner: 'ui-test', hidden: false, subagents: Array.from({ length: 7 }, (_, i) => ({ id: `worker-${i}`, model: 'second', task: `Task ${i}`, tokens: i, running: true })),
-    } })
-    const ui = await $.ui.mount({ plugin: 'ollama', surface, component: 'AbovePrompt', requestId: `short-workers-${surface}`,
-      props: { ...props, maxRows: 6, bodyColumns: 60 } })
-    expect(await ui.find({ key: 'subagent-worker-2' })).toBeDefined()
-    expect(await ui.find({ key: 'subagent-worker-3' })).toBeUndefined()
-    expect(await ui.find({ type: 'Text', text: '+4 more' })).toBeDefined()
-    await ui.press({ key: 'subagents-toggle' })
-    expect(await ui.find({ key: 'subagent-worker-0' })).toBeUndefined()
-    expect(f.writes).toEqual([])
-    await ui.unmount()
-  })
-}
-
-for (const surface of ['desktop', 'terminal'] as const) {
-  test(`${surface}: unconfirmed workers show Starting while confirmed native workers retain their identity`, async ($, on) => {
-    setup(on, { ...initial, activity: { owner: 'ui-test', hidden: false, subagents: [
-      { id: 'starting', model: '', confirmed: false, task: 'Starting work', tokens: 0, running: true },
-      { id: 'routed', model: 'deepseek-v4.1-flash:cloud', confirmed: false, task: 'Ollama work', tokens: 0, running: true },
-      { id: 'native', model: 'claude-opus-5-5', confirmed: true, task: 'Native work', tokens: 50, running: true },
-    ] } })
-    const ui = await $.ui.mount({ plugin: 'ollama', surface, component: 'AbovePrompt', requestId: `worker-identity-${surface}`, props })
-    expect(await ui.find({ type: 'Text', text: 'Starting…' })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: 'DeepSeek v4.1 Flash · Starting…' })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: 'Opus 5.5' })).toBeDefined()
     await ui.unmount()
   })
 }

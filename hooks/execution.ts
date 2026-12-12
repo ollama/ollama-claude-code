@@ -8,7 +8,6 @@ import { matchingReply, toOllamaBody, toolResultsMatch, wholeRequest, withoutUns
 import { captureWindow, releaseWindow } from './window'
 import { isOllamaModel } from './models'
 import { forgetTemplate, loadTemplate, saveTemplate } from './templates'
-import { activityTime, recordOllamaUsage, startAgentActivity, startMainActivity, updateAgentActivity, updateMainActivity } from './activity'
 import { redactResponseBody } from './diagnostics'
 
 export { moveLegacyTemplates } from './templates'
@@ -37,12 +36,6 @@ type Run = {
   requestId?: string
   retired?: boolean
   workflow?: boolean
-  output?: number
-  measuredOutput?: number
-  duration?: number
-  actualModel?: string
-  activityFailed?: boolean
-  activityEffort?: Thinking
   forked?: boolean
   turnId?: string
 }
@@ -75,7 +68,7 @@ async function fail($: EngineInterface, run: Run, phase: string, reason: string,
     : reason
   run.failure = phase === 'connection' ? detail
     : phase === 'history' ? `Ollama history failed: ${detail}`
-    : `Ollama ${phase} failed${status ? ` (HTTP ${status})` : ''}: ${detail} Change model with /model or Ollama settings, then start a new turn.`
+    : `Ollama ${phase} failed${status ? ` (HTTP ${status})` : ''}: ${detail} Choose a model with /ollama model, then start a new turn.`
   const model = label(run.model)
   if (phase === 'connection' && run.connection) invalidateStaleConnection(run.connection.base, false)
   try {
@@ -110,7 +103,7 @@ async function fail($: EngineInterface, run: Run, phase: string, reason: string,
             if (current.endpoint && current.endpoint !== run.connection.base) return current
             return { ...current, connected: false, connectionIssue: detail, notice: '' }
           }
-          const hint = phase === 'history' ? '' : ' Change model with /model or Ollama settings.'
+          const hint = phase === 'history' ? '' : ' Choose a model with /ollama model.'
           return { ...current, notice: `Ollama ${model} · ${phase}${status ? ` · HTTP ${status}` : ''}: ${detail}${hint}` }
         })
       }
@@ -212,7 +205,6 @@ export async function executionSpawn($: Parameters<Hook<'agent.spawn'>>[0], e: P
     run.workflow = Boolean(e.workflow)
     run.resolvedModel = started.model
     agents.set(started.agentId, run)
-    await startAgentActivity($, run.sessionId, { id: started.agentId, model: run.model || '', confirmed: false, task: (e.description || e.prompt).replace(/\s+/g, ' ').trim().slice(0, 160), tokens: 0, running: true })
   }
   else if (run) await releaseWindow($, run).catch(() => undefined)
   return started
@@ -227,9 +219,6 @@ async function adoptWorker($: EngineInterface, agentId: string, stepModel: strin
     return existing
   }
   agents.set(agentId, run)
-  const listed = await Promise.resolve().then(() => $.agent.list()).catch(() => [])
-  const task = listed.find(agent => agent.id === agentId)?.description ?? ''
-  await startAgentActivity($, run.sessionId, { id: agentId, model: run.model || '', confirmed: false, task: task.replace(/\s+/g, ' ').trim().slice(0, 160), tokens: 0, running: true })
   return run
 }
 
@@ -252,20 +241,6 @@ export const recordResponse: Hook<'session.append'> = async ($, e, next) => {
     if (index === rows.length - 1) entry.replyUuid = result.uuid
   }
   return result
-}
-
-async function* observeFirstOutput(stream: ReturnType<Parameters<Hook<'turn.step'>>[2]>, start: () => void) {
-  for await (const chunk of stream) {
-    const output = (chunk.kind === 'text' || chunk.kind === 'thinking') ? chunk.text
-      : chunk.kind === 'tool' ? chunk.name : chunk.kind === 'input' ? chunk.json : undefined
-    if (output) {
-      start()
-      yield chunk
-      return yield* stream
-    }
-    yield chunk
-  }
-  return await stream.result
 }
 
 export async function* executionStep($: Parameters<Hook<'turn.step'>>[0], e: Parameters<Hook<'turn.step'>>[1], next: Parameters<Hook<'turn.step'>>[2]) {
@@ -291,49 +266,16 @@ export async function* executionStep($: Parameters<Hook<'turn.step'>>[0], e: Par
   // A fallback can change the host's model between steps of the same turn.
   run.stepModel = e.model
   if (e.model === 'default' && !run.worker) run.resolvedModel = await $.session.model().catch(() => undefined)
-  const routed = Boolean(run.model)
-  const model = run.model || e.model
   run.accepted = false
   run.requestId = undefined
   inFlight.set(loop, run)
-  const activityRun = run
-  run.activityEffort = !routed && typeof e.effort === 'string' ? e.effort : undefined
-  const main = (running: boolean) => ({ model: activityRun.actualModel ?? model, target: activityRun.model, effort: activityRun.activityEffort, tokens: activityRun.output ?? 0, ...(activityRun.duration ? { tokensPerSecond: (activityRun.measuredOutput ?? 0) * 1000 / activityRun.duration } : {}), running })
-  if (!e.agentId) await startMainActivity($, run.sessionId, main(true))
-  else await updateAgentActivity($, run.sessionId, e.agentId, row => ({ ...row, model, running: true, failed: undefined }))
-  let firstOutput: Promise<number | undefined> | undefined
-  let delivered = false
   try {
-    // No catch/retry around this stream: an error after delivery may follow a
-    // tool call. Retrying here could execute it twice.
-    const stream = next(e)
-    const result = e.agentId ? yield* stream : yield* observeFirstOutput(stream, () => { firstOutput = activityTime($) })
-    delivered = true
-    const ended = firstOutput && await activityTime($)
-    const began = await firstOutput
-    if (run.accepted && !run.failed) await recordOllamaUsage($, run.sessionId, result.usage)
-    run.actualModel = result.usage?.model ?? model
-    if (run.failed && routed) run.activityEffort = undefined
-    const output = result.usage?.output_tokens
-    if (typeof output === 'number' && Number.isFinite(output) && output >= 0) {
-      run.output = (run.output ?? 0) + output
-      if (began !== undefined && ended !== undefined && ended > began) {
-        run.measuredOutput = (run.measuredOutput ?? 0) + output
-        run.duration = (run.duration ?? 0) + ended - began
-      }
-    }
-    if (e.agentId) await updateAgentActivity($, run.sessionId, e.agentId, row => ({ ...row, model: run.actualModel!, confirmed: true, tokens: run.output ?? 0 }))
-    else await updateMainActivity($, run.sessionId, main(true))
-    return result
+    // The host owns the stream. Replaying it could repeat a tool call.
+    return yield* next(e)
   } catch (error) {
     if (run.accepted && !run.failed && !next.signal?.aborted) await fail($, run, 'stream', 'The response was interrupted before it finished.')
     throw error
   } finally {
-    if (!delivered) {
-      run.activityFailed = true
-      if (e.agentId) await updateAgentActivity($, run.sessionId, e.agentId, row => ({ ...row, running: false, failed: true }))
-      else await updateMainActivity($, run.sessionId, main(false))
-    }
     if (inFlight.get(loop) === run) inFlight.delete(loop)
   }
 }
@@ -356,7 +298,6 @@ export async function executionCompact($: Parameters<Hook<'session.compact'>>[0]
     if (result.messages && previous && history.get(key) === previous) {
       history.set(key, templateOnly(previous.request))
     }
-    if (run.accepted && 'usage' in result && result.usage) await recordOllamaUsage($, run.sessionId, { ...result.usage, model: run.model }).catch(() => undefined)
     return result
   } finally {
     if (compactions.get(loop) === run) compactions.delete(loop)
@@ -385,15 +326,11 @@ export async function executionComplete($: Parameters<Hook<'turn.complete'>>[0],
     return result
   } finally {
     if (agent && current()) {
-      await updateAgentActivity($, run.sessionId, agent, row => current()
-        ? { ...row, running: false, failed: run.failed || run.activityFailed || !completed || e.isAborted || e.reason !== 'answer' } : row)
-      if (current()) {
-        agents.delete(agent)
-        if (inFlight.get(agent) === run) inFlight.delete(agent)
-        history.delete(historyKey(run.sessionId, agent))
-        void forgetTemplate($, historyKey(run.sessionId, agent)).catch(() => undefined)
-        await releaseWindow($, run).catch(() => undefined)
-      }
+      agents.delete(agent)
+      if (inFlight.get(agent) === run) inFlight.delete(agent)
+      history.delete(historyKey(run.sessionId, agent))
+      void forgetTemplate($, historyKey(run.sessionId, agent)).catch(() => undefined)
+      await releaseWindow($, run).catch(() => undefined)
     } else if (!agent && current()) {
       const entry = history.get(historyKey(run.sessionId, MAIN))
       if (entry?.turnId === e.turnId) {
@@ -406,9 +343,6 @@ export async function executionComplete($: Parameters<Hook<'turn.complete'>>[0],
           const reply = Array.isArray(rows) ? rows.at(-1) : undefined
           if (reply?.role === 'assistant') entry.replyUuid = reply.uuid
         }
-      }
-      if (current() && noticeRevisions.get(run.sessionId) === run.noticeRevision) {
-        await updateMainActivity($, run.sessionId, { model: run.actualModel ?? (run.model || run.stepModel), target: run.model, effort: run.activityEffort, tokens: run.output ?? 0, ...(run.duration ? { tokensPerSecond: (run.measuredOutput ?? 0) * 1000 / run.duration } : {}), running: false })
       }
       if (current()) turns.delete(e.turnId)
       if (inFlight.get(MAIN) === run) inFlight.delete(MAIN)
@@ -508,7 +442,7 @@ export async function executionFetch($: Parameters<Hook<'http.fetch'>>[0], e: Pa
   // step gets a fresh marker in executionStep; auxiliary requests are separate.
   if (run.model && knownConversation && !auxiliary && (run.accepted || run.failed)) return run.failed
     ? { deny: run.failure! }
-    : { deny: 'The Ollama response was interrupted; this request cannot be replayed. Change model with /model or start a new turn.' }
+    : { deny: 'The Ollama response was interrupted; this request cannot be replayed. Choose a model with /ollama model or start a new turn.' }
   if (!run.model) {
     if (!matchesStepModel(body.model, run.stepModel) || auxiliary || !knownConversation) return next(e)
     const cleaned = withoutUnsignedThinking(body)
@@ -624,7 +558,6 @@ async function sendToOllama($: Parameters<Hook<'http.fetch'>>[0], run: Run, conn
   if (next.signal.aborted || run.retired) return { deny: 'Request cancelled.' }
   let response: Awaited<ReturnType<typeof next>>
   try {
-    run.activityEffort = request.effectiveEffort
     response = await next({ url: request.url, init: request.init })
   }
   catch (error) {

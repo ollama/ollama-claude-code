@@ -25,14 +25,8 @@ export type ModelWindow = { model?: string; endpoint?: string; maximum?: number;
 
 export type OpenMenu = { key: string; query?: string } | null
 
-export type MainActivity = { model: string; target: string; effort?: Thinking; tokens: number; tokensPerSecond?: number; running: boolean }
-export type SubagentActivity = { id: string; model: string; confirmed?: boolean; task: string; tokens: number; running: boolean; failed?: boolean }
-export type OllamaUsage = { requests: number; inputTokens?: number; outputTokens?: number }
-export type ActivityState = { owner: string; main?: MainActivity; subagents: SubagentActivity[]; hidden: boolean; ollama?: OllamaUsage }
-
 export type ViewState = {
   owner?: string
-  activity?: ActivityState
   preferences: Preferences
   models: OllamaModel[]
   connected: boolean
@@ -49,8 +43,6 @@ declare module 'claude-code' {
   interface PluginState {
     'ollama': {
       view: Shaped<ViewState>
-      activity: Shaped<ActivityState>
-      appearance: Shaped<{ isDark: boolean }>
       windowOwner: Shaped<{ previous?: string; written?: string }>
     }
   }
