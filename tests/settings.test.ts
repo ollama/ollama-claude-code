@@ -68,18 +68,20 @@ test('choosing the suggested model pins it across mode changes and older session
   expect((await savePreference($, 'next', 'mode', 'subagent')).model).toBe(kimi)
 })
 
-test('migration keeps the model last shown in the picker across mode changes and reloads', async () => {
-  const { engine, values } = storage()
+test('reading per-mode settings leaves them untouched until the user selects one model', async () => {
+  const { engine, values, writes } = storage()
   const legacy = { enabled: false, mode: 'full', full: 'old-main', subagent: 'old-worker', fullEffort: 'high', subagentEffort: 'low' }
   values.set('preferences:old', { version: 1, value: legacy })
   values.set('preferences:old:mode', { version: 1, value: 'subagent' })
   values.set('preferences:old:subagent', { version: 1, value: 'edited-worker' })
   values.set('preference-defaults-v1', { version: 1, value: legacy })
-  const migrated = { enabled: false, mode: 'subagent', model: 'edited-worker', fullEffort: 'high', subagentEffort: 'low' }
-  expect(await loadPreferences(engine, 'old')).toEqual(migrated)
+  expect(await loadPreferences(engine, 'old')).toEqual({ enabled: false, mode: 'subagent', model: 'edited-worker', fullEffort: 'high', subagentEffort: 'low' })
+  expect(writes).toEqual([])
   expect(await loadPreferences(engine, 'fresh')).toMatchObject({ enabled: false, model: 'old-main' })
-  expect(await savePreference(engine, 'old', 'mode', 'full')).toEqual({ ...migrated, mode: 'full' })
+  expect(writes).toEqual(['preferences:fresh'])
+  expect((await savePreference(engine, 'old', 'mode', 'full')).model).toBe('old-main')
   await savePreference(engine, 'old', 'model', 'shared-choice')
+  await savePreference(engine, 'old', 'mode', 'subagent')
   expect((await loadPreferences(engine, 'old')).model).toBe('shared-choice')
   expect((await loadPreferences(engine, 'next')).model).toBe('shared-choice')
 })
@@ -93,17 +95,6 @@ test('an older chat keeps its only saved model or follows its mode when both wer
   expect((await loadPreferences(engine, 'partial')).model).toBe('only-choice')
   expect((await loadPreferences(engine, 'empty')).model).toBe('kimi-k3.1-pro:cloud')
   expect((await savePreference(engine, 'empty', 'mode', 'subagent')).model).toBe('inkling-2-small:cloud')
-})
-
-test('a failed model migration can be retried without losing either legacy value', async () => {
-  const store = storage()
-  const legacy = { version: 1, value: { enabled: true, mode: 'full', full: 'main', subagent: 'worker' } }
-  store.values.set('preferences:old', legacy)
-  store.fail('preferences:old')
-  expect(await rejected(loadPreferences(store.engine, 'old'))).toBe(true)
-  expect(store.values.get('preferences:old')).toEqual(legacy)
-  store.fail('')
-  expect((await loadPreferences(store.engine, 'old')).model).toBe('main')
 })
 
 test('concurrent edits preserve independent fields and the last saved choice', async () => {
@@ -261,19 +252,9 @@ test('patch publication rereads unrelated durable edits instead of overwriting t
   expect(await loadPreferences($, 'fresh')).toEqual(expected)
 })
 
-test('older defaults stay readable when conversion fails and retry on the next chat', async () => {
-  const store = storage()
-  const $ = store.engine
-  const deepseek = 'deepseek-v4.1-flash:cloud'
-  const earlier = { version: 2, value: { enabled: true, mode: 'subagent', model: deepseek, subagentEffort: 'low' } }
-  store.values.set('preference-defaults-v1', earlier)
-  store.fail('preference-defaults-v1')
-  expect(await loadPreferences($, 'first')).toEqual(earlier.value)
-  expect(store.values.get('preference-defaults-v1')).toEqual(earlier)
-  store.fail('')
-  expect(await loadPreferences($, 'fresh')).toEqual(earlier.value)
-  expect(store.values.get('preference-defaults-v1')).toEqual({ version: 1, value: { enabled: true, mode: 'subagent', full: deepseek, subagent: deepseek, subagentEffort: 'low' } })
-  store.values.set('preference-defaults-v1', { version: 2, value: { enabled: false, mode: 'full', model: null } })
-  expect(await loadPreferences($, 'follows-mode')).toEqual({ enabled: false, mode: 'full', model: 'kimi-k3.1-pro:cloud' })
-  expect(store.values.get('preference-defaults-v1')).toEqual({ version: 1, value: { enabled: false, mode: 'full', full: '', subagent: '' } })
+test('seeding a chat leaves single-model defaults untouched', async () => {
+  const { engine, values, writes } = storage()
+  values.set('preference-defaults-v1', { version: 2, value: { enabled: false, mode: 'full', model: null } })
+  expect(await loadPreferences(engine, 'fresh')).toEqual({ enabled: false, mode: 'full', model: 'kimi-k3.1-pro:cloud' })
+  expect(writes).toEqual(['preferences:fresh'])
 })

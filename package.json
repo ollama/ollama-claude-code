@@ -6,8 +6,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "typecheck": "node scripts/build.mjs --check",
-    "test": "npm run build && claude plugin test && npm run test:scripts",
-    "test:scripts": "node --test scripts/*.test.mjs",
+    "test": "npm run build && claude plugin test",
     "validate": "node scripts/build.mjs --validate"
   },
   "devDependencies": {

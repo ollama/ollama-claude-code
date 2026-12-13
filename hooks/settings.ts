@@ -65,11 +65,11 @@ function preferenceRecord(raw: unknown): PreferenceRecord {
 }
 
 function chatPreferences({ full, subagent, ...saved }: StoredPreferences): SavedPreferences {
-  // The old two-model picker showed the choice for the chat's last active mode, even when Off.
-  const lastChoice = saved.mode === 'full' ? full : subagent
-  return { ...saved, model: saved.model || lastChoice?.trim() || full?.trim() || subagent?.trim() || null }
+  const choice = saved.mode === 'full' ? full : subagent
+  return { ...saved, model: saved.model || choice?.trim() || full?.trim() || subagent?.trim() || null }
 }
 
+// Running sessions share this key, and earlier releases only accept version 1.
 type SharedRecord = { version: 1; value: Omit<SavedPreferences, 'model'> & { full: string; subagent: string } }
 
 function sharedRecord({ model, ...fields }: SavedPreferences): SharedRecord {
@@ -86,12 +86,12 @@ function envelope(value: unknown, allowV2 = false): { version: 1 | 2; value: unk
 
 // Read every field before initializing anything, so damaged or orphaned records
 // cannot be silently replaced by defaults. Store failures propagate to the UI.
-async function readStored($: EngineInterface, sessionId: string, migrate = true): Promise<SavedPreferences | undefined> {
+async function readStored($: EngineInterface, sessionId: string): Promise<SavedPreferences | undefined> {
   const base = key(sessionId)
   const saved = await $.store.get(base)
   const record = saved === undefined ? undefined : preferenceRecord(saved)
-  const migrateRoles = record?.version === 1 && !record.value.model
-  for (const field of !record || migrateRoles ? storedFields : fields) {
+  const keys = !record || (record.version === 1 && !record.value.model) ? storedFields : fields
+  for (const field of keys) {
     const savedField = await $.store.get(`${base}:${field}`)
     if (savedField === undefined) continue
     const value = envelope(savedField).value
@@ -102,33 +102,22 @@ async function readStored($: EngineInterface, sessionId: string, migrate = true)
     const edit = typeof decoded === 'string' ? decoded.trim() : decoded
     if (edit !== '') Object.assign(record.value, { [field]: edit })
   }
-  if (!record) return undefined
-  const preferences = chatPreferences(record.value)
-  if (migrateRoles && migrate) {
-    // Freeze the old pick before a mode change. A concurrent :model edit
-    // still wins because field records take precedence over this base record.
-    await $.store.set(base, { version: 2, value: preferences })
-  }
-  return preferences
+  return record && chatPreferences(record.value)
 }
 
 async function readDefaults($: EngineInterface): Promise<SavedPreferences> {
   try {
     const saved = await $.store.get(DEFAULTS_KEY)
-    if (saved === undefined) return { ...initial }
-    const record = preferenceRecord(saved)
-    if (record.version === 2) await $.store.set(DEFAULTS_KEY, sharedRecord(record.value)).catch(() => undefined)
-    return chatPreferences(record.value)
+    return saved === undefined ? { ...initial } : chatPreferences(preferenceRecord(saved).value)
   } catch {
     throw new Error('Could not read saved defaults for new chats. The saved values were left unchanged.')
   }
 }
 
-// Never seed or migrate a destination just to prove another copy is redundant.
 export async function forgetRedundantPreferences($: EngineInterface, sessionId: string, owner: string, names: Set<string>): Promise<boolean> {
   const base = key(sessionId)
   const records = storedFields.map(field => `${base}:${field}`).filter(name => names.has(name))
-  if (!names.has(base) || names.size !== records.length + 1 || !await readStored($, owner, false)) return false
+  if (!names.has(base) || names.size !== records.length + 1 || !await readStored($, owner)) return false
   for (const name of records) await $.store.delete(name)
   await $.store.delete(base)
   return true
@@ -139,7 +128,7 @@ async function loadSaved($: EngineInterface, sessionId: string, defaults?: Saved
   try {
     const saved = await readStored($, sessionId)
     if (saved) return saved
-    const source = sourceId && sourceId !== sessionId ? await readStored($, sourceId, false) : undefined
+    const source = sourceId && sourceId !== sessionId ? await readStored($, sourceId) : undefined
     const seed = source ?? (defaults === undefined ? await readDefaults($) : preferenceRecord({ version: 2, value: defaults }).value)
     await $.store.set(key(sessionId), { version: 2, value: seed })
     return seed
