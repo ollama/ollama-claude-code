@@ -103,9 +103,8 @@ export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>
     // the label, behind the button so the whole disclosure receives the click.
     return <Box key={`${key}-control`} flexDirection="column" alignItems="stretch" flexShrink={0}>
       <Box height={0} flexShrink={0} flexDirection="row" justifyContent="flex-end" alignItems="flex-start"
-        paddingRight={1} overflow="visible">
-        {/* Half a text row centers the 14 px icon in Desktop's 28 px button. */}
-        <Box paddingTop={0.5}>
+        paddingRight={0.75} overflow="visible">
+        <Box paddingTop={0.375}>
           <Svg source={chevronSvg(expanded ? 'up' : 'down')} alt={`${expanded ? 'Collapse' : 'Expand'} ${subject}`}
             width={chevronSize} height={chevronSize} />
         </Box>
