@@ -18,7 +18,6 @@ export type OllamaModel = {
   parameterContext?: number
   efforts: Thinking[]
   defaultEffort?: Thinking
-  isDecision: boolean
 }
 
 export type ModelWindow = { model?: string; endpoint?: string; maximum?: number; detected?: number; defaultContext?: number; effective?: number; override?: number }

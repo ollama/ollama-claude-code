@@ -5,9 +5,8 @@ import type { ViewState } from '../types'
 const initial: ViewState = {
   preferences: { enabled: true, mode: 'full', model: 'first', fullEffort: 'high', subagentEffort: 'on' },
   models: [
-    { name: 'first', isCloud: false, isDecision: false, contextLength: 8192, efforts: ['low', 'high', 'xhigh'], defaultEffort: 'low' },
-    { name: 'second', isCloud: false, isDecision: false, contextLength: 8192, efforts: ['off', 'on'], defaultEffort: 'off' },
-    { name: 'decider', isCloud: false, isDecision: true, contextLength: 8192, efforts: [] },
+    { name: 'first', isCloud: false, contextLength: 8192, efforts: ['low', 'high', 'xhigh'], defaultEffort: 'low' },
+    { name: 'second', isCloud: false, contextLength: 8192, efforts: ['off', 'on'], defaultEffort: 'off' },
   ],
   connected: true, endpoint: 'http://localhost:11434', settingsOpen: false, notice: '',
 }

@@ -46,18 +46,17 @@ function compareModels(a: { name: string }, b: { name: string }): number {
   return recommendation(a.name) - recommendation(b.name) || a.name.localeCompare(b.name)
 }
 
-export function modelChoices<T extends Pick<OllamaModel, 'name' | 'isCloud' | 'isDecision'>>(models: T[], selected?: string | readonly string[]): T[] {
-  const selectedNames = new Set(typeof selected === 'string' ? [selected] : selected)
-  const groups = new Map<string, T[]>()
+export function modelChoices<T extends Pick<OllamaModel, 'name' | 'isCloud'>>(models: T[], selected?: string): T[] {
+  const choices = new Map<string, T>()
   for (const model of models) {
-    if (model.isDecision) continue
     const key = `${model.isCloud}:${canonicalModel(model.name)}`
-    groups.set(key, [...(groups.get(key) ?? []), model])
+    const previous = choices.get(key)
+    // Keep the selected spelling. Otherwise prefer the bare name over :latest.
+    if (!previous || model.name === selected || (previous.name !== selected && model.name.length < previous.name.length)) {
+      choices.set(key, model)
+    }
   }
-  return [...groups.values()].flatMap(group => {
-    const retained = group.filter(model => selectedNames.has(model.name))
-    return retained.length ? retained : [group.reduce((a, b) => a.name.length <= b.name.length ? a : b)]
-  }).sort(compareModels)
+  return [...choices.values()].sort(compareModels)
 }
 
 // A local daemon may list only names. The hosted catalog also supplies
@@ -72,7 +71,7 @@ export function tagModels(text: string, cloud: boolean): OllamaModel[] {
     const name = cloud && !isCloudModel(row.name) ? row.name + (row.name.includes(':') ? '-cloud' : ':cloud') : row.name
     const isCloud = cloud || isCloudModel(name, row.remote_host)
     const length = row.details?.context_length
-    return [{ name, isCloud, isDecision: false, contextLength: isCloud && Number.isSafeInteger(length) && length! > 0 ? length! : 0, efforts: [] }]
+    return [{ name, isCloud, contextLength: isCloud && Number.isSafeInteger(length) && length! > 0 ? length! : 0, efforts: [] }]
   })
 }
 

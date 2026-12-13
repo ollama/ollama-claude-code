@@ -10,7 +10,7 @@ export async function isOllamaModel($: EngineInterface, candidate: string): Prom
   const matches = (model: string) => canonicalModel(model) === name
   if (matches((await getPreferences($)).model)) return true
   const view = await readView($)
-  if (view.models.some(model => !model.isDecision && matches(model.name))) return true
+  if (view.models.some(model => matches(model.name))) return true
   if (cachedModels(view.endpoint).some(model => matches(model.name))) return true
   const legacy = await $.store.get('model-catalog-v1')
   return Array.isArray(legacy) && legacy.some(row => typeof row?.model === 'string' && matches(row.model))

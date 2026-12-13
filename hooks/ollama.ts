@@ -58,7 +58,7 @@ export async function showModel($: EngineInterface, connection: Connection, name
   if (!isChatModel(shown.capabilities)) throw new Error('Choose an Ollama chat model that supports tools.')
   const parsed = parseShow(shown)
   const cloud = connection.base === 'https://ollama.com' || isCloudModel(name, shown.remote_host)
-  return { name, ...parsed, contextLength: cloud ? parsed.contextLength : parsed.parameterContext ?? 0, maximumContext: parsed.contextLength || undefined, isCloud: cloud, isDecision: false }
+  return { name, ...parsed, contextLength: cloud ? parsed.contextLength : parsed.parameterContext ?? 0, maximumContext: parsed.contextLength || undefined, isCloud: cloud }
 }
 
 export type Discovery = { models: OllamaModel[]; complete: boolean; connected: boolean; connectionIssue?: string }

@@ -60,15 +60,17 @@ export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>
   const { preferences } = state
   const model = preferences.model
   const effort = preferences.mode === 'full' ? preferences.fullEffort : preferences.subagentEffort
-  const models = state.settingsOpen ? modelChoices(state.models, model) : []
-  const selected = (state.settingsOpen ? models : state.models).find(one => one.name === model)
-  const options = models.map(one => ({ value: one.name, label: modelLabel(one) }))
-  // Before the first lookup we only know the user's saved choice.
-  if (model && !selected) {
-    const checked = state.connected || state.connectionIssue || models.length
-    options.unshift({ value: model, label: checked ? `${model} (unavailable)` : model })
+  const selected = state.models.find(one => one.name === model)
+  function modelOptions() {
+    const rows = state.openMenu?.key === 'model' ? modelChoices(state.models, model) : selected ? [selected] : []
+    const options = rows.map(one => ({ value: one.name, label: modelLabel(one) }))
+    if (!model) options.unshift({ value: '', label: 'Choose model' })
+    else if (!selected) {
+      const checked = state.connected || state.connectionIssue || state.models.length
+      options.unshift({ value: model, label: checked ? `${model} (unavailable)` : model })
+    }
+    return options
   }
-  if (!model) options.unshift({ value: '', label: 'Choose model' })
   const efforts = selected?.efforts ?? []
   const currentEffort = effort && efforts.includes(effort) ? effort : selected?.defaultEffort
   const isTerminal = e.surface === 'terminal'
@@ -155,7 +157,7 @@ export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>
       {state.settingsOpen ? (
         <Box key="settings-panel" flexDirection="column" paddingTop={isDesktop ? 'md' : undefined} rowGap={settingsGap}>
           {!openRow || openRow === 'model' ? field('Model', label => picker({ key: 'model', label, value: model,
-            options, searchable: true, onSelect: actions.setModel }), openRow === 'model') : null}
+            options: modelOptions(), searchable: true, onSelect: actions.setModel }), openRow === 'model') : null}
           {efforts.length > 0 && (!openRow || openRow === 'effort') ? field('Effort', label => picker({ key: 'effort', label, value: currentEffort ?? '',
             options: efforts.map(value => ({ value, label: effortLabels[value] })),
             onSelect: value => actions.setEffort(value === selected?.defaultEffort ? undefined : value as Thinking) })) : null}
