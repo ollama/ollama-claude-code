@@ -45,14 +45,14 @@ test('local training maximum stays unknown until an allocation is reported; clou
   expect(await readModelWindow(f.engine, cloud, 'large')).toMatchObject({ maximum: 1048576, effective: 1048576, source: 'cloud' })
 })
 
-test('offline startup uses the selected endpoint cloud cache without assuming a local allocation', async () => {
+test('offline startup never applies a context limit from a saved discovery list', async () => {
   const f = fixture()
   f.offline()
   await f.engine.store.set(`model-discovery-v1:${encodeURIComponent(local.base)}`, [
     { name: 'kimi:cloud', isCloud: true, isDecision: false, contextLength: 262144, efforts: [] },
     { name: 'local-model', isCloud: false, isDecision: false, contextLength: 0, maximumContext: 1048576, efforts: [] },
   ])
-  expect(await readModelWindow(f.engine, local, 'kimi:cloud')).toMatchObject({ effective: 262144, source: 'cloud' })
+  expect((await readModelWindow(f.engine, local, 'kimi:cloud')).effective).toBeUndefined()
   expect((await readModelWindow(f.engine, cloud, 'kimi:cloud')).effective).toBe(undefined)
   expect((await readModelWindow(f.engine, local, 'local-model')).effective).toBe(undefined)
 })

@@ -3,7 +3,7 @@ import type { EngineInterface } from 'claude-code'
 import type { ModelWindow, OllamaModel, Preferences } from '../types'
 import { getConnection, OllamaConnectionError, runningContext, showModel } from './ollama'
 import type { Connection } from './ollama'
-import { invalidateStaleConnection, readCachedModels } from './discovery'
+import { cachedModels, invalidateStaleConnection } from './discovery'
 import { getPreferences, updateView } from './runtime'
 import { isCloudModel, mergeModels } from './catalog'
 
@@ -39,7 +39,7 @@ export async function lookupWindow($: EngineInterface, connection: Connection, m
     requested === undefined ? $.store.get(overrideKey(connection, model)).catch(() => undefined) : requested,
   ])
   // Cached metadata is useful for display but cannot authorize a request.
-  const metadata = info instanceof Error ? (await readCachedModels($, connection)).find(item => item.name === model) : info
+  const metadata = info instanceof Error ? cachedModels(connection.base).find(item => item.name === model) : info
   const maximum = positive(metadata?.maximumContext) ? metadata.maximumContext : metadata?.isCloud && positive(metadata.contextLength) ? metadata.contextLength : undefined
   const declared = metadata?.isCloud ? maximum : metadata?.parameterContext
   const detected = !metadata?.isCloud && positive(allocation) ? allocation : declared

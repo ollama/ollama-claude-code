@@ -32,8 +32,8 @@ test('uses ollama-chat on a legacy install and ignores its stale snapshot after 
     const f = await fixture(t)
     await write(path.join(path.dirname(f.sourceFile), pluginStoreName(legacyId)), { model: 'old', archived: true })
     if (hasCurrentStore) await write(f.sourceFile, { model: 'current' })
-    const configs = { [legacyId]: { options: { modelCatalog: 'legacy' } } }
-    if (hasCurrentStore) configs[oldId] = { options: { modelCatalog: 'current' } }
+    const configs = { [legacyId]: { options: { model: 'legacy' } } }
+    if (hasCurrentStore) configs[oldId] = { options: { model: 'current' } }
     await write(f.settingsFile, { pluginConfigs: configs })
     await migrateSettings(f)
     assert.deepEqual(await read(f.destinationFile), hasCurrentStore ? { model: 'current' } : { model: 'old', archived: true })
@@ -41,7 +41,7 @@ test('uses ollama-chat on a legacy install and ignores its stale snapshot after 
   }
 })
 
-test('copies settings without request caches and preserves the source and enablement', async t => {
+test('copies settings without prompts or catalogs and preserves the source and enablement', async t => {
   const f = await fixture(t)
   const store = {
     'preferences:chat': { version: 1, value: { enabled: true, mode: 'subagent', full: 'a', subagent: 'b' } },
@@ -49,16 +49,19 @@ test('copies settings without request caches and preserves the source and enable
     'native-model-v1:last': 'opus', 'chat-owner-v1:raw': 'desktop:logical',
     'connection-v1': 'http://localhost:11434', unknownFutureKey: { preserve: [1, null, false] },
   }
-  const settings = { model: 'sonnet', enabledPlugins: { [oldId]: false }, pluginConfigs: { [oldId]: { options: { modelCatalog: '[]' } }, unrelated: { options: { a: true } } } }
-  await write(f.sourceFile, { ...store, 'request-template-v1:chat': { version: 1, system: 'exact', tools: [] } })
-  await write(f.destinationFile, { 'request-template-index-v1': [{ key: 'chat', slot: 0 }] })
+  const settings = { model: 'sonnet', enabledPlugins: { [oldId]: false }, pluginConfigs: { [oldId]: { options: { modelCatalog: '[]', keep: true } }, unrelated: { options: { a: true } } } }
+  await write(f.sourceFile, {
+    ...store, 'request-template-v1:chat': { version: 1, system: 'exact', tools: [] },
+    'model-catalog-v1': [{ model: 'old' }], 'model-discovery-v1:local': [], 'model-discovery-at-v1:local': 1,
+  })
+  await write(f.destinationFile, { 'request-template-index-v1': [{ key: 'chat', slot: 0 }], 'model-discovery-v2:local': { models: [] } })
   await write(f.settingsFile, settings)
   const original = await fs.readFile(f.sourceFile, 'utf8')
   const result = await migrateSettings(f)
   assert.equal(result.changedFiles, 2)
   assert.deepEqual(await read(f.destinationFile), store)
   assert.equal(await fs.readFile(f.sourceFile, 'utf8'), original)
-  assert.deepEqual(await read(f.settingsFile), { ...settings, pluginConfigs: { ...settings.pluginConfigs, [newId]: settings.pluginConfigs[oldId] } })
+  assert.deepEqual(await read(f.settingsFile), { ...settings, pluginConfigs: { ...settings.pluginConfigs, [newId]: { options: { keep: true } } } })
   assert.equal((await fs.stat(f.destinationFile)).mode & 0o777, 0o600)
   const snapshot = await fs.readFile(f.settingsFile, 'utf8')
   assert.equal((await migrateSettings(f)).changedFiles, 0)
@@ -68,13 +71,14 @@ test('copies settings without request caches and preserves the source and enable
 test('preserves destination-only keys but refuses different overlapping values before any write', async t => {
   const f = await fixture(t)
   await write(f.sourceFile, { keep: 1, newKey: 2 })
-  await write(f.destinationFile, { keep: 1, destinationOnly: true })
+  const previous = { keep: 1, destinationOnly: true, 'model-catalog-v1': [{ model: 'legacy-native-row' }] }
+  await write(f.destinationFile, previous)
   await migrateSettings(f)
-  assert.deepEqual(await read(f.destinationFile), { keep: 1, newKey: 2, destinationOnly: true })
+  assert.deepEqual(await read(f.destinationFile), { ...previous, newKey: 2 })
   await write(f.sourceFile, { keep: 3 })
   await write(f.settingsFile, { pluginConfigs: { [oldId]: { options: {} } } })
   await assert.rejects(migrateSettings(f), /conflicting destination data/)
-  assert.deepEqual(await read(f.destinationFile), { keep: 1, newKey: 2, destinationOnly: true })
+  assert.deepEqual(await read(f.destinationFile), { ...previous, newKey: 2 })
   assert.equal((await read(f.settingsFile)).pluginConfigs[newId], undefined)
 })
 

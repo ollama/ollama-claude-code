@@ -65,8 +65,11 @@ export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>
   const models = state.settingsOpen ? modelChoices(state.models, model) : []
   const selected = (state.settingsOpen ? models : state.models).find(one => one.name === model)
   const options = models.map(one => ({ value: one.name, label: modelLabel(one) }))
-  // Keep unavailable saved models visible without changing the user's choice.
-  if (model && !selected) options.unshift({ value: model, label: `${model} (unavailable)` })
+  // Before the first lookup we only know the user's saved choice.
+  if (model && !selected) {
+    const checked = state.connected || state.connectionIssue || models.length
+    options.unshift({ value: model, label: checked ? `${model} (unavailable)` : model })
+  }
   if (!model) options.unshift({ value: '', label: 'Choose model' })
   const efforts = selected?.efforts ?? []
   const currentEffort = effort && efforts.includes(effort) ? effort : selected?.defaultEffort

@@ -55,9 +55,15 @@ async function directory(dir) {
     await fs.mkdir(dir, { mode: 0o700 })
   }
 }
-function withoutRequestCache(store) {
+function withoutCaches(store) {
   return Object.fromEntries(Object.entries(store).filter(([key]) =>
-    !key.startsWith('request-template-v1:') && key !== 'request-template-index-v1'))
+    !key.startsWith('request-template-v1:') && key !== 'request-template-index-v1' &&
+    !/^model-discovery-(?:v1|v2|at-v1):/.test(key)))
+}
+function withoutCatalog(config) {
+  if (!object(config?.options) || !Object.hasOwn(config.options, 'modelCatalog')) return config
+  const { modelCatalog, ...options } = config.options
+  return { ...config, options }
 }
 function merge(source, destination, label) {
   const result = { ...destination }
@@ -120,13 +126,20 @@ export async function migrateSettings({ configDir = process.env.CLAUDE_CONFIG_DI
     const sourceSnapshot = sourceIndex === 0 ? recentSnapshot : await read(sourceFile)
     const files = [sourceFile, destinationFile, settingsFile]
     const snapshots = [sourceSnapshot, destinationSnapshot, settingsSnapshot]
-    const source = withoutRequestCache(parse(sourceSnapshot, 'Source plugin store'))
-    const merged = merge(source, withoutRequestCache(destination), 'Plugin store')
+    const source = withoutCaches(parse(sourceSnapshot, 'Source plugin store'))
+    // Never copy the old native picker catalog. Keep an existing destination
+    // record so the routing guard can still recognize its native picker rows.
+    delete source['model-catalog-v1']
+    const merged = merge(source, withoutCaches(destination), 'Plugin store')
     let nextSettings = settings
     if (Object.hasOwn(configs, sourceId)) {
       if (!object(configs[sourceId])) throw new Error('Source plugin configuration is malformed; left unchanged.')
-      if (Object.hasOwn(configs, DESTINATION) && !isDeepStrictEqual(configs[sourceId], configs[DESTINATION])) throw new Error('Plugin configuration has conflicting destination data; nothing was replaced.')
-      nextSettings = { ...settings, pluginConfigs: { ...configs, [DESTINATION]: configs[sourceId] } }
+      const config = withoutCatalog(configs[sourceId])
+      if (Object.hasOwn(configs, DESTINATION)) {
+        if (!isDeepStrictEqual(config, withoutCatalog(configs[DESTINATION]))) throw new Error('Plugin configuration has conflicting destination data; nothing was replaced.')
+      } else {
+        nextSettings = { ...settings, pluginConfigs: { ...configs, [DESTINATION]: config } }
+      }
     }
     const changes = []
     if (!isDeepStrictEqual(merged, destination)) changes.push({ file: destinationFile, value: merged, snapshot: destinationSnapshot })

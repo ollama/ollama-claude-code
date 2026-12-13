@@ -62,7 +62,7 @@ export async function showModel($: EngineInterface, connection: Connection, name
 export type Discovery = { models: OllamaModel[]; complete: boolean; connected: boolean; connectionIssue?: string }
 
 // Only a live response from the configured endpoint confirms connectivity.
-export async function readTags($: EngineInterface, connection: Connection): Promise<
+async function readTags($: EngineInterface, connection: Connection): Promise<
   { models: OllamaModel[] } | { connectionIssue: string }
 > {
   const response = await $.http.fetch(`${connection.base}/api/tags`, { headers: headers(connection) }).catch(() => undefined)

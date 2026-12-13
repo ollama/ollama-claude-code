@@ -1,13 +1,12 @@
 import { expect, test } from 'claude-code/testing'
 import type { EngineInterface } from 'claude-code'
-import { invalidateStaleConnection, loadModels } from '../hooks/discovery'
+import { cachedModels, invalidateStaleConnection, loadModels } from '../hooks/discovery'
 import { CLOUD_CATALOG } from '../hooks/catalog'
 
 function fixture(name: string) {
   const base = `http://${name}:11434`
-  const values = new Map<string, unknown>([['connection-v1', base]])
   const requests: string[] = []
-  const writes: string[] = []
+  const storage: string[] = []
   let now = 0
   let local = ['old-local']
   let cloud = ['old-remote']
@@ -15,7 +14,7 @@ function fixture(name: string) {
   let cloudOffline = false
   const engine = {
     clock: { now: async () => now },
-    store: { get: async (key: string) => values.get(key), set: async (key: string, value: unknown) => { writes.push(key); values.set(key, value) } },
+    store: { get: async (key: string) => storage.push(key), set: async (key: string) => storage.push(key) },
     http: { fetch: async (url: string) => {
       requests.push(url)
       if (offline || cloudOffline && url === CLOUD_CATALOG) throw new Error('offline')
@@ -25,7 +24,7 @@ function fixture(name: string) {
     } },
   } as unknown as EngineInterface
   return {
-    engine, values, requests, writes, connection: { base, key: '' },
+    engine, requests, storage, connection: { base, key: '' },
     advance: (ms: number) => { now += ms },
     models: (names: string[], cloudNames = cloud) => { local = names; cloud = cloudNames },
     offline: (value: boolean) => { offline = value },
@@ -47,76 +46,27 @@ test('opening a cold picker reads only the local and cloud lists regardless of m
   expect(cloud.requests).toEqual([CLOUD_CATALOG])
 })
 
-test('refresh skips identical writes but repairs a snapshot changed by another process', async () => {
-  const f = fixture('shared-snapshot')
-  const key = `model-discovery-v2:${encodeURIComponent(f.connection.base)}`
+test('first load, cached opens and refreshes keep the catalog out of the store', async () => {
+  const f = fixture('memory-only')
+  const { base } = f.connection
   const first = await loadModels(f.engine, f.connection)
-  f.advance(500)
+  expect(cachedModels(base)).toEqual(first.models)
+  await loadModels(f.engine, f.connection)
+  f.models(['replacement'], [])
   await loadModels(f.engine, f.connection, true)
-  expect(f.writes).toEqual([key])
-  f.values.set(key, { at: 500, complete: true, models: [{ ...first.models[0], name: 'other' }] })
-  f.advance(500)
-  const live = await loadModels(f.engine, f.connection, true)
-  expect(f.writes).toEqual([key, key])
-  expect(f.values.get(key)).toEqual({ at: 1000, complete: true, models: live.models })
+  expect(cachedModels(base).map(model => model.name)).toEqual(['replacement'])
+  expect(f.storage).toEqual([])
 })
 
-test('a new session reuses a fresh catalog only while its endpoint is reachable', async () => {
-  const saved = [{ name: 'shared', isCloud: false, isDecision: false, contextLength: 0, efforts: [] }]
-  for (const [name, age, unreachable] of [['fresh-discovery', 60000, false], ['stale-discovery', 300000, false], ['unreachable-discovery', 60000, true]] as const) {
-    const f = fixture(name)
-    const key = `model-discovery-v2:${encodeURIComponent(f.connection.base)}`
-    f.advance(600000)
-    f.values.set(key, { models: saved, complete: true, at: 600000 - age })
-    if (unreachable) invalidateStaleConnection(f.connection.base, false)
-    const discovery = await loadModels(f.engine, f.connection)
-    if (name !== 'fresh-discovery') {
-      // A complete discovery records when it finished, for the next session.
-      expect(f.requests).toContain(CLOUD_CATALOG)
-      expect(f.values.get(key)).toEqual({ at: 600000, complete: true, models: discovery.models })
-      continue
-    }
-    expect(discovery).toEqual({ models: saved, complete: true, connected: true })
-    expect(f.requests).toEqual([`${f.connection.base}/api/tags`])
-    expect(f.writes).toEqual([])
-    // A refresh the user asks for still asks Ollama.
-    await loadModels(f.engine, f.connection, true)
-    expect(f.requests).toContain(CLOUD_CATALOG)
-  }
-})
-
-test('a partial refresh cannot inherit an earlier complete timestamp, even with identical rows', async () => {
-  const f = fixture('partial-snapshot')
-  const key = `model-discovery-v2:${encodeURIComponent(f.connection.base)}`
+test('connection changes invalidate freshness without dropping the current list', async () => {
+  const f = fixture('changed-health')
   const first = await loadModels(f.engine, f.connection)
-  f.advance(1000)
-  f.cloudOffline(true)
-  const partial = await loadModels(f.engine, f.connection, true)
-  expect(partial.models).toEqual(first.models)
-  expect(f.values.get(key)).toEqual({ at: 1000, complete: false, models: first.models })
-  const next = fixture('partial-next-process')
-  next.values.set(`model-discovery-v2:${encodeURIComponent(next.connection.base)}`, f.values.get(key))
-  next.advance(2000)
-  next.offline(true)
-  expect(await loadModels(next.engine, next.connection)).toMatchObject({ complete: false, connected: false, models: first.models })
-  expect(next.requests).toContain(CLOUD_CATALOG)
-})
-
-test('legacy timestamps and damaged snapshots cannot authorize removal of picker rows', async () => {
-  for (const legacy of [false, true]) {
-    const f = fixture(`unverified-${legacy}`)
-    const endpoint = encodeURIComponent(f.connection.base)
-    const models = [{ name: 'retained', isCloud: false, isDecision: false, contextLength: 0, efforts: [] }]
-    if (legacy) {
-      f.values.set(`model-discovery-v1:${endpoint}`, models)
-      f.values.set(`model-discovery-at-v1:${endpoint}`, 0)
-    } else f.values.set(`model-discovery-v2:${endpoint}`, { at: 0, complete: true, models: [...models, {}] })
-    f.cloudOffline(true)
-    const discovery = await loadModels(f.engine, f.connection)
-    expect(discovery.complete).toBe(false)
-    expect(discovery.models).toContainEqual(models[0])
-    expect(f.requests).toContain(CLOUD_CATALOG)
-  }
+  f.offline(true)
+  invalidateStaleConnection(f.connection.base, false)
+  expect(await loadModels(f.engine, f.connection)).toMatchObject({ connected: false, models: first.models })
+  f.offline(false)
+  invalidateStaleConnection(f.connection.base, true)
+  expect((await loadModels(f.engine, f.connection)).connected).toBe(true)
 })
 
 test('model discovery shares pending requests, caches for five minutes, and finds newly released models', async () => {
@@ -161,13 +111,18 @@ test('partial catalogs keep cached rows until a successful refresh', async () =>
   expect((await loadModels(f.engine, f.connection)).models.map(model => model.name)).toEqual(['new-local'])
 })
 
-test('an offline startup recovers saved discovery without borrowing another endpoint catalog', async () => {
-  const f = fixture('saved-discovery')
-  const saved = [{ name: 'saved-local', isCloud: false, isDecision: false, contextLength: 8192, efforts: [] }]
-  f.values.set(`model-discovery-v1:${encodeURIComponent(f.connection.base)}`, saved)
-  f.offline(true)
-  expect((await loadModels(f.engine, f.connection)).models).toEqual(saved)
-  const other = fixture('different-discovery')
-  other.offline(true)
-  expect((await loadModels(other.engine, other.connection)).models).toEqual([])
+test('changing the endpoint drops its catalog even when an earlier fetch finishes late', async () => {
+  const old = fixture('older')
+  const current = fixture('current')
+  let release!: () => void
+  const waiting = new Promise<void>(resolve => { release = resolve })
+  const fetch = old.engine.http.fetch
+  old.engine.http.fetch = async (url, init) => { await waiting; return fetch(url, init) }
+  const loading = loadModels(old.engine, old.connection)
+  current.offline(true)
+  expect((await loadModels(current.engine, current.connection)).models).toEqual([])
+  release()
+  expect((await loading).models.length).toBeGreaterThan(0)
+  expect(cachedModels(current.connection.base)).toEqual([])
+  expect(cachedModels(old.connection.base)).toEqual([])
 })

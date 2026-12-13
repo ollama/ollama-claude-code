@@ -2,7 +2,7 @@ import type { EngineInterface, Register } from 'claude-code'
 import { loadPreferences, savePreferences } from './settings'
 import type { OllamaModel, Preferences, ViewState } from '../types'
 import { getConnection, saveConnection, UnsupportedModelError } from './ollama'
-import { loadModels, readCachedModels } from './discovery'
+import { loadModels } from './discovery'
 import {
   copyChatPreferences, forgetAliasedPreferences, getPreferences, invalidatePreferences, notice,
   preferenceOwner, preferenceRevision, preferencesForRender, readView, rememberClear, updateView,
@@ -39,18 +39,14 @@ async function refresh($: EngineInterface, reason: 'session' | 'picker' | 'refre
   try {
     const preferences = await getPreferences($)
     const connection = await getConnection($)
-    // Restore saved choices locally. Only the picker or an explicit refresh
-    // needs to enumerate every local and cloud model.
-    const saved = reason === 'session' ? await readCachedModels($, connection) : undefined
     if (version !== refreshVersion || await $.session.id() !== owner) return
-    await updateView($, current => ({ ...current, ...(revision === preferenceRevision ? { preferences } : {}),
-      ...(current.endpoint !== connection.base ? { models: [], connected: false, connectionIssue: undefined, notice: '', routingWarning: undefined } : {}),
-      ...(saved ? { models: saved, connected: false, connectionIssue: undefined } : {}), endpoint: connection.base }))
+    await updateView($, current => ({ ...current, endpoint: connection.base,
+      ...(revision === preferenceRevision ? { preferences } : {}),
+      ...(reason === 'session' || current.endpoint !== connection.base
+        ? { models: [], connected: false, connectionIssue: undefined, modelWindow: undefined } : {}),
+      ...(current.endpoint !== connection.base ? { notice: '', routingWarning: undefined } : {}) }))
     if (reason !== 'session') {
-      const { models, connected, connectionIssue } = await loadModels($, connection, requested, async models => {
-        if (version !== refreshVersion || await $.session.id() !== owner) return
-        await updateView($, current => ({ ...current, models: pickerRows(current, models), connected: false }))
-      })
+      const { models, connected, connectionIssue } = await loadModels($, connection, requested)
       if (version !== refreshVersion || await $.session.id() !== owner) return
       await updateView($, current => ({ ...current, models: pickerRows(current, models), connected, connectionIssue, notice: requested ? '' : current.notice }))
     }
@@ -152,9 +148,10 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     if (await isLaunched($)) return next(e)
     await resetWindows($, true).catch(() => undefined)
-    // Discard old request caches without reading or migrating their contents.
+    // Discard obsolete caches without reading or migrating their contents.
     for (const key of await $.store.keys().catch(() => [])) {
-      if (key.startsWith('request-template-v1:') || key === 'request-template-index-v1') {
+      if (key.startsWith('request-template-v1:') || key === 'request-template-index-v1' ||
+          /^model-discovery-(?:v1|v2|at-v1):/.test(key)) {
         await $.store.delete(key).catch(() => undefined)
       }
     }

@@ -19,7 +19,6 @@ function setup(on: On, initialState = initial, entrypoint?: string) {
   let connectionRead: (() => Promise<unknown>) | undefined
   let failedStoreKey = ''
   const values = new Map<string, unknown>([['preferences:ui-test', { version: 1, value: state.preferences }], ['connection-v1', state.endpoint]])
-  values.set(`model-discovery-v1:${encodeURIComponent(state.endpoint)}`, state.models.filter(model => !model.isDecision))
   const writes: string[] = []
   const reads: string[] = []
   const clock = mock.clock(on)
@@ -58,16 +57,18 @@ function setup(on: On, initialState = initial, entrypoint?: string) {
   }
 }
 
-test('startup discards old request caches without reading the prompts or changing settings', async ($, on) => {
+test('startup drops request and discovery caches without reading them or changing preferences', async ($, on) => {
   const f = setup(on, { ...initial, preferences: { ...initial.preferences, enabled: false } })
   const before = [...f.values]
   const legacy = 'request-template-v1:["ui-test","main"]'
   f.values.set(legacy, { version: 1, system: 'private', tools: [] })
   f.values.set('request-template-index-v1', [{ key: 'ui-test', slot: 0 }])
+  for (const version of ['v1', 'at-v1', 'v2']) f.values.set(`model-discovery-${version}:old`, ['stale'])
   on('store.keys', () => ({ value: [...f.values.keys()] }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/project', surface: 'terminal', isInteractive: true })
   expect(f.reads).not.toContain(legacy)
+  expect(f.reads.some(key => key.startsWith('model-discovery-'))).toBe(false)
   expect([...f.values]).toEqual(before)
 })
 
@@ -185,7 +186,7 @@ test('Off makes no startup or native picker requests and still discovers models 
   expect(f.state().preferences.enabled).toBe(false)
 })
 
-test('startup reads saved choices and checks only the selected local model and allocation', async ($, on) => {
+test('startup ignores old discovery data and checks only the selected local model and allocation', async ($, on) => {
   const endpoint = 'http://reused-discovery:11434'
   const f = setup(on, { ...initial, endpoint })
   const requests: string[] = []
@@ -203,7 +204,8 @@ test('startup reads saved choices and checks only the selected local model and a
   expect(f.reads.filter(key => key === 'preferences:reused-discovery-session')).toHaveLength(1)
   expect(f.reads.filter(key => key === 'connection-v1')).toHaveLength(1)
   expect(f.state().connected).toBe(true)
-  expect(f.state().models.map(model => model.name)).toEqual(['first', 'second'])
+  expect(f.state().models.map(model => model.name)).toEqual(['first'])
+  expect(f.reads.some(key => key.startsWith('model-discovery-'))).toBe(false)
 })
 
 test('Subagents waits for settings or a worker before looking up the model', async ($, on) => {
@@ -258,24 +260,23 @@ test('nested session starts check a cloud model once and effort changes need no 
   await ui.unmount()
 })
 
-test('a warm catalog keeps choices visible offline and Advanced can refresh after recovery', async ($, on) => {
+test('offline startup keeps just the selection and Advanced can refresh after recovery', async ($, on) => {
   const endpoint = 'http://warm-offline:11434'
   const f = setup(on, { ...initial, endpoint }, 'claude-desktop')
-  await f.clock.advance(600000)
-  f.values.set(`model-discovery-v2:${encodeURIComponent(endpoint)}`, {
-    at: f.clock.now() - 5000, models: initial.models.slice(0, 2), complete: true,
-  })
   f.http(() => ({ deny: 'Connection refused' }))
   on('classic.SessionStart', () => ({}))
   await $.classic.SessionStart({ source: 'startup', session_id: 'ui-test' })
   const ui = await $.ui.mount({ plugin: 'ollama', surface: 'desktop', component: 'AbovePrompt', requestId: 'offline', props })
   await ui.press({ key: 'settings' })
   await ui.press({ key: 'advanced' })
-  expect(f.state().models.map(model => model.name)).toEqual(['first', 'second'])
+  expect(f.state().models).toEqual([])
+  expect(f.state().preferences.model).toBe('first')
   expect(f.state().connectionIssue).toContain('warm-offline')
   expect(await ui.find({ type: 'Text', text: 'Connected' })).toBeUndefined()
-  f.http(() => ({ value: { status: 200, ok: true, headers: {}, text: '{"models":[],"capabilities":["tools"]}' } }))
+  f.http(() => ({ value: { status: 200, ok: true, headers: {}, text: '{"models":[{"name":"second","capabilities":["tools"]}],"capabilities":["tools"]}' } }))
   await ui.press({ key: 'refresh' })
+  expect(f.state().models.map(model => model.name)).toContain('second')
+  expect(f.writes).toEqual([])
   expect(f.state().connectionIssue).toBeUndefined()
   expect(f.state().connected).toBe(true)
   expect(await ui.find({ type: 'Text', text: 'Connected' })).toBeDefined()
@@ -431,11 +432,15 @@ test('native new alias keeps the current chat’s model even when another chat s
 
 test('a control drawn in the previous chat cannot change the resumed chat', async ($, on) => {
   const fixture = setup(on)
+  fixture.http((_, e) => ({ value: { status: 200, ok: true, headers: {}, text: JSON.stringify({
+    models: e.url === initial.endpoint + '/api/tags' ? [{ name: 'first' }, { name: 'second' }] : [],
+  }) } }))
   const resumed = { ...initial.preferences, enabled: false, mode: 'subagent', model: 'resumed-model' }
   fixture.values.set('preferences:resumed', { version: 1, value: resumed })
   const old = await $.ui.mount({ plugin: 'ollama', surface: 'desktop', component: 'AbovePrompt', requestId: 'old-chat', props })
   await old.press({ key: 'settings' })
   await old.press({ key: 'model' })
+  await fixture.clock.settle()
   fixture.session('resumed')
   await old.press({ key: 'model-option-second' })
   expect(fixture.values.get('preferences:ui-test:model')).toEqual({ version: 1, value: 'second' })
@@ -552,10 +557,14 @@ test('a terminal mode menu opened while a prompt is pending stays open', async (
 for (const surface of ['desktop', 'terminal'] as const) {
   test(`${surface}: large catalogs render a bounded list and search can select the last model`, async ($, on) => {
     const models = Array.from({ length: 1000 }, (_, i) => ({ ...initial.models[0]!, name: `model-${String(i).padStart(3, '0')}` }))
-    const { writes, values } = setup(on, { ...initial, models, preferences: { ...initial.preferences, model: 'model-000' } })
+    const { writes, values, http, clock } = setup(on, { ...initial, models: [], preferences: { ...initial.preferences, model: 'model-000' } })
+    http((_, e) => ({ value: { status: 200, ok: true, headers: {}, text: JSON.stringify({
+      models: e.url === initial.endpoint + '/api/tags' ? models : [], capabilities: ['tools'],
+    }) } }))
     const ui = await $.ui.mount({ plugin: 'ollama', surface, component: 'AbovePrompt', requestId: 'large', props })
     await ui.press({ key: 'settings' })
     await ui.press({ key: 'model' })
+    await clock.settle()
     const rowHeight = surface === 'desktop' ? 2 : 1
     for (const i of [0, 510, 999]) {
       await ui.redraw({ ...props, scroll: { bodyRows: 20, offset: i * rowHeight } })
@@ -579,8 +588,8 @@ test('the context picker saves supported presets per model and restores the repo
   const requests: string[] = []
   f.http((_, e) => {
     requests.push(e.url)
-    return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify(e.url.endsWith('/api/ps')
-      ? { models: [] }
+    return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify(!e.url.endsWith('/api/show')
+      ? { models: e.url === initial.endpoint + '/api/tags' ? [{ name: 'first' }, { name: 'second' }] : [] }
       : { capabilities: ['tools'], parameters: 'num_ctx 200000', model_info: { 'test.context_length': 1_048_576 } }) } }
   })
   const ui = await $.ui.mount({ plugin: 'ollama', surface: 'desktop', component: 'AbovePrompt', requestId: 'context-edit', props })
@@ -606,6 +615,7 @@ test('the context picker saves supported presets per model and restores the repo
   expect((await ui.find({ key }))?.props.value).toBe('auto')
   await ui.select({ key, value: '65536' })
   await ui.press({ key: 'model' })
+  await f.clock.settle()
   await ui.press({ key: 'model-option-second' })
   await ui.press({ key: 'advanced' })
   expect((await ui.find({ key: `context-${initial.endpoint}-second` }))?.props.value).toBe('auto')
