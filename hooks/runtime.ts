@@ -2,9 +2,8 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
 import { DEFAULT_PREFERENCES, inheritPreferences, loadPreferences, loadSavedPreferences, type SavedPreferences } from './settings'
 import type { Preferences, ViewState } from '../types'
-export type { ViewState } from '../types'
 
-export const view = atom({ plugin: 'ollama', key: 'view' } as const, {
+const view = atom({ plugin: 'ollama', key: 'view' } as const, {
   owner: '',
   preferences: DEFAULT_PREFERENCES,
   models: [], connected: false, endpoint: '', settingsOpen: false, openMenu: null, notice: '',
@@ -96,11 +95,6 @@ export async function preferencesForRender($: EngineInterface, owner: string): P
 }
 
 function forSession(current: ViewState, owner: string): ViewState {
-  // Retire obsolete notices saved by older versions of the status bar.
-  if (current.notice === 'The model switch did not finish. Choose a model with /model or select the use setting again to retry.' ||
-      (current.preferences?.mode === 'subagent' && current.notice?.endsWith(' · history: The previous assistant response is unavailable. Start a new conversation. Change model with /model or Ollama settings.'))) {
-    current = { ...current, notice: '' }
-  }
   if (current.owner === owner) return current
   // Adopt an older activation's view once. A different chat always starts
   // compact, without an editor or notice left open by the previous chat.

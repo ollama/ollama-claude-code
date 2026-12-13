@@ -1,7 +1,7 @@
 import type { EngineInterface, HttpInit, HttpResponse } from 'claude-code'
 import type { OllamaModel, Thinking } from '../types'
 import { connectionAddress, parseShow, shortName, toOllamaBody, type Show } from './route'
-import { CLOUD_CATALOG, cloudModels, isChatModel, isCloudModel, mergeModels, tagModels } from './catalog'
+import { CLOUD_CATALOG, isChatModel, isCloudModel, mergeModels, tagModels } from './catalog'
 
 export type Connection = Readonly<{ base: string; key: string }>
 const CONNECTION_KEY = 'connection-v1'
@@ -11,7 +11,7 @@ export class OllamaRequestError extends Error {
 }
 
 export class OllamaConnectionError extends Error {
-  constructor(readonly endpoint: string) {
+  constructor(endpoint: string) {
     const host = new URL(endpoint).host
     super(endpoint === 'https://ollama.com'
       ? `Can't reach ${host}. Check your internet connection and try again.`
@@ -81,7 +81,7 @@ export async function discoverModels($: EngineInterface, connection: Connection)
   const [tags, catalog] = await Promise.all([
     readTags($, connection),
     connection.base === 'https://ollama.com' ? undefined : $.http.fetch(CLOUD_CATALOG)
-      .then(response => response.ok ? cloudModels(response.text) : undefined).catch(() => undefined),
+      .then(response => response.ok ? tagModels(response.text, true) : undefined).catch(() => undefined),
   ])
   if ('connectionIssue' in tags) return { models: catalog ?? [], complete: false, connected: false, ...tags }
   // Details are loaded only for the selected model. A public cloud entry
@@ -96,7 +96,7 @@ export async function prepareRequest(
   effort: Thinking | undefined,
   connection: Connection,
   known?: OllamaModel,
-): Promise<{ url: string; init: HttpInit; effectiveEffort?: Thinking; capabilities: OllamaModel }> {
+): Promise<{ url: string; init: HttpInit; capabilities: OllamaModel }> {
   if (!model.trim()) throw new Error('Choose an Ollama model.')
   const capabilities = known ?? await showModel($, connection, model)
   // Omit an unsupported override so Ollama resolves its own model default.
@@ -111,7 +111,6 @@ export async function prepareRequest(
   return {
     url: `${connection.base}/v1/messages`,
     capabilities,
-    effectiveEffort: supportedEffort ?? capabilities.defaultEffort,
     init: {
       method: 'POST',
       headers: { ...headers(connection), 'anthropic-version': '2023-06-01' },

@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import type { EngineInterface, Hook } from 'claude-code'
-import type { Preferences } from '../hooks/settings'
+import type { Preferences } from '../types'
 import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, forgetChat, recordResponse } from '../hooks/execution'
 import { readView, updateView } from '../hooks/runtime'
 

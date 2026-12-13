@@ -5,11 +5,9 @@ import { pickerMenu } from './menu'
 import type { Menu } from './menu'
 import { displayName, modelChoices, modelLabel } from './catalog'
 
-export type UIState = ViewState
-
 const HELD_OFF = 'Claude answered instead of Ollama because your organization hasn’t approved this plugin. Ask an administrator to enable it in managed settings.'
 
-export type UIActions = {
+type UIActions = {
   setMode: (mode: Mode | 'never') => Promise<void>
   setModel: (model: string) => Promise<void>
   setEffort: (effort: Thinking | undefined) => Promise<void>
@@ -56,7 +54,7 @@ function contextLengthOptions(window: ModelWindow | undefined) {
   return [{ value: 'auto', label }, ...options]
 }
 
-export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>, state: UIState, actions: UIActions) {
+export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>, state: ViewState, actions: UIActions) {
   const els = $.ui.resolve(e)
   const { Box, Button, Input, Select, Text } = els
   const { preferences } = state

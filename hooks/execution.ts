@@ -180,7 +180,7 @@ async function snapshot($: EngineInterface, stepModel: string, worker: boolean):
   }
   if (model) {
     try {
-      run.connection = { ...await getConnection($) }
+      run.connection = await getConnection($)
       if (sessionId !== await $.session.id()) throw new Error('Chat changed while capturing the connection.')
       run.modelInfo = await captureWindow($, run, run.connection, model).catch(() => undefined)
     }
@@ -197,15 +197,15 @@ export async function executionSpawn($: Parameters<Hook<'agent.spawn'>>[0], e: P
   let started: Awaited<ReturnType<typeof next>>
   try { started = await next(e) }
   catch (error) {
-    if (run) await releaseWindow($, run).catch(() => undefined)
+    await releaseWindow($, run).catch(() => undefined)
     throw error
   }
-  if (started.agentId && run && !agents.has(started.agentId)) {
+  if (started.agentId && !agents.has(started.agentId)) {
     run.workflow = Boolean(e.workflow)
     run.resolvedModel = started.model
     agents.set(started.agentId, run)
   }
-  else if (run) await releaseWindow($, run).catch(() => undefined)
+  else await releaseWindow($, run).catch(() => undefined)
   return started
 }
 
@@ -245,22 +245,21 @@ export const recordResponse: Hook<'session.append'> = async ($, e, next) => {
 export async function* executionStep($: Parameters<Hook<'turn.step'>>[0], e: Parameters<Hook<'turn.step'>>[1], next: Parameters<Hook<'turn.step'>>[2]) {
   const loop = e.agentId ?? MAIN
   let run = e.agentId ? agents.get(e.agentId) : turns.get(e.turnId)
-  if (!run && !e.agentId) {
-    const owner = await $.session.id()
-    noticeRevisions.set(owner, ++noticeSequence)
-    run = await snapshot($, e.model, false)
-    if (run) turns.set(e.turnId, run)
-  }
-  // A failure ends its own turn. A live worker's next turn, such as one a
-  // message resumes, captures current settings instead of repeating it.
-  if (e.agentId && run?.failed && run.turnId && run.turnId !== e.turnId) {
+  if (!run) {
+    if (e.agentId) run = await adoptWorker($, e.agentId, e.model)
+    else {
+      const owner = await $.session.id()
+      noticeRevisions.set(owner, ++noticeSequence)
+      run = await snapshot($, e.model, false)
+      turns.set(e.turnId, run)
+    }
+  } else if (e.agentId && run.failed && run.turnId && run.turnId !== e.turnId) {
+    // A resumed worker gets fresh settings after a failed turn.
     const stale = run
     run = Object.assign(await snapshot($, e.model, true), { workflow: stale.workflow, forked: stale.forked, resolvedModel: stale.resolvedModel })
     agents.set(e.agentId, run)
     await releaseWindow($, stale).catch(() => undefined)
   }
-  if (!run && e.agentId) run = await adoptWorker($, e.agentId, e.model)
-  if (!run) return yield* next(e)
   if (run.turnId !== e.turnId) run.routing = undefined
   run.turnId = e.turnId
   // A fallback can change the host's model between steps of the same turn.

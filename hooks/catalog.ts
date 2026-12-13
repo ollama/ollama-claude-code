@@ -16,7 +16,6 @@ export function displayName(model: string, showLatest = false): string {
   return tag === 'latest' && !showLatest ? name : `${name} (${tag})`
 }
 
-
 export function isChatModel(capabilities: unknown): boolean {
   return Array.isArray(capabilities) && capabilities.includes('tools') && !capabilities.includes('decision')
 }
@@ -43,7 +42,7 @@ function recommendation(name: string): number {
   return 2
 }
 
-export function compareModels(a: { name: string }, b: { name: string }): number {
+function compareModels(a: { name: string }, b: { name: string }): number {
   return recommendation(a.name) - recommendation(b.name) || a.name.localeCompare(b.name)
 }
 
@@ -75,10 +74,6 @@ export function tagModels(text: string, cloud: boolean): OllamaModel[] {
     const length = row.details?.context_length
     return [{ name, isCloud, isDecision: false, contextLength: isCloud && Number.isSafeInteger(length) && length! > 0 ? length! : 0, efforts: [] }]
   })
-}
-
-export function cloudModels(text: string): OllamaModel[] {
-  return tagModels(text, true)
 }
 
 export function mergeModels(preferred: OllamaModel[], fallback: OllamaModel[]): OllamaModel[] {

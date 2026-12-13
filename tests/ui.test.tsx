@@ -1,8 +1,8 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { Hook, On } from 'claude-code'
-import type { UIState } from '../hooks/ui'
+import type { ViewState } from '../types'
 
-const initial: UIState = {
+const initial: ViewState = {
   preferences: { enabled: true, mode: 'full', model: 'first', fullEffort: 'high', subagentEffort: 'on' },
   models: [
     { name: 'first', isCloud: false, isDecision: false, contextLength: 8192, efforts: ['low', 'high', 'xhigh'], defaultEffort: 'low' },

@@ -1,6 +1,5 @@
 import type { EngineInterface } from 'claude-code'
 import type { Mode, Thinking, Preferences } from '../types'
-export type { Mode, Preferences } from '../types'
 
 const modeDefaults: Record<Mode, string> = { subagent: 'inkling-2-small:cloud', full: 'kimi-k3.1-pro:cloud' }
 
@@ -152,10 +151,6 @@ export async function loadSavedPreferences($: EngineInterface, sessionId: string
 
 export async function loadPreferences($: EngineInterface, sessionId: string, sourceId?: string): Promise<Preferences> {
   return effectivePreferences(await loadSavedPreferences($, sessionId, sourceId))
-}
-
-export async function savePreference<K extends keyof Preferences>($: EngineInterface, sessionId: string, field: K, value: Preferences[K]): Promise<Preferences> {
-  return savePreferences($, sessionId, { [field]: value } as Partial<Preferences>)
 }
 
 export async function savePreferences($: EngineInterface, sessionId: string, patch: Partial<Preferences>): Promise<Preferences> {

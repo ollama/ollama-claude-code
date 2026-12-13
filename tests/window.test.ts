@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { EngineInterface } from 'claude-code'
 import { parseShow } from '../hooks/route'
-import { captureWindow, readModelWindow, refreshConfiguredWindow, releaseWindow, resetWindows, saveModelWindow } from '../hooks/window'
+import { captureWindow, lookupWindow, refreshConfiguredWindow, releaseWindow, resetWindows, saveModelWindow } from '../hooks/window'
 
 const local = { base: 'http://localhost:11434', key: '' }
 const cloud = { base: 'https://ollama.com', key: '' }
@@ -39,10 +39,12 @@ function fixture(initial?: string) {
 
 test('local training maximum stays unknown until an allocation is reported; cloud uses its maximum', async () => {
   const f = fixture()
-  expect(await readModelWindow(f.engine, local, 'large')).toMatchObject({ maximum: 1048576, source: 'unknown' })
+  const { window } = await lookupWindow(f.engine, local, 'large')
+  expect(window.maximum).toBe(1048576)
+  expect(window.effective).toBeUndefined()
   f.running(32768)
-  expect(await readModelWindow(f.engine, local, 'large')).toMatchObject({ maximum: 1048576, effective: 32768, source: 'running' })
-  expect(await readModelWindow(f.engine, cloud, 'large')).toMatchObject({ maximum: 1048576, effective: 1048576, source: 'cloud' })
+  expect((await lookupWindow(f.engine, local, 'large')).window).toMatchObject({ maximum: 1048576, effective: 32768 })
+  expect((await lookupWindow(f.engine, cloud, 'large')).window).toMatchObject({ maximum: 1048576, effective: 1048576 })
 })
 
 test('offline startup never applies a context limit from a saved discovery list', async () => {
@@ -52,24 +54,24 @@ test('offline startup never applies a context limit from a saved discovery list'
     { name: 'kimi:cloud', isCloud: true, isDecision: false, contextLength: 262144, efforts: [] },
     { name: 'local-model', isCloud: false, isDecision: false, contextLength: 0, maximumContext: 1048576, efforts: [] },
   ])
-  expect((await readModelWindow(f.engine, local, 'kimi:cloud')).effective).toBeUndefined()
-  expect((await readModelWindow(f.engine, cloud, 'kimi:cloud')).effective).toBe(undefined)
-  expect((await readModelWindow(f.engine, local, 'local-model')).effective).toBe(undefined)
+  expect((await lookupWindow(f.engine, local, 'kimi:cloud')).window.effective).toBeUndefined()
+  expect((await lookupWindow(f.engine, cloud, 'kimi:cloud')).window.effective).toBe(undefined)
+  expect((await lookupWindow(f.engine, local, 'local-model')).window.effective).toBe(undefined)
 })
 
 test('manual windows are endpoint/model scoped, bounded by known maximum, and reset without metadata', async () => {
   const f = fixture()
   expect((await saveModelWindow(f.engine, local, 'large', '65536')).effective).toBe(65536)
-  expect((await readModelWindow(f.engine, cloud, 'large')).override).toBe(undefined)
-  expect((await readModelWindow(f.engine, local, 'different')).override).toBe(undefined)
+  expect((await lookupWindow(f.engine, cloud, 'large')).window.override).toBe(undefined)
+  expect((await lookupWindow(f.engine, local, 'different')).window.override).toBe(undefined)
   for (const value of ['0', '1.5', '9007199254740992', '1048577']) {
     let failed = false
     try { await saveModelWindow(f.engine, local, 'large', value) } catch { failed = true }
     expect(failed).toBe(true)
   }
   f.offline()
-  expect((await readModelWindow(f.engine, local, 'large')).effective).toBe(65536)
-  expect(await saveModelWindow(f.engine, local, 'large', 'auto')).toMatchObject({ source: 'unknown' })
+  expect((await lookupWindow(f.engine, local, 'large')).window.effective).toBe(65536)
+  expect((await saveModelWindow(f.engine, local, 'large', 'auto')).effective).toBeUndefined()
 })
 
 async function setMode(f: ReturnType<typeof fixture>, mode: 'subagent' | 'full') {
@@ -167,12 +169,12 @@ test('disabled native compaction leaves the user runtime cap untouched', async (
 
 test('a local cloud proxy reports its real maximum and a local override cannot enlarge the allocation', async () => {
   const f = fixture()
-  expect((await readModelWindow(f.engine, local, 'model:cloud')).effective).toBe(1048576)
+  expect((await lookupWindow(f.engine, local, 'model:cloud')).window.effective).toBe(1048576)
   f.running(32768)
   let failed = false
   try { await saveModelWindow(f.engine, local, 'large', '65536') } catch { failed = true }
   expect(failed).toBe(true)
-  expect((await readModelWindow(f.engine, local, 'large')).effective).toBe(32768)
+  expect((await lookupWindow(f.engine, local, 'large')).window.effective).toBe(32768)
 })
 
 
@@ -194,7 +196,7 @@ test('metadata arriving after a run ends cannot reapply its window; concurrent o
   const second = saveModelWindow(f.engine, local, 'large', '65536')
   saving.release()
   await Promise.all([first, second])
-  expect((await readModelWindow(f.engine, local, 'large')).override).toBe(65536)
+  expect((await lookupWindow(f.engine, local, 'large')).window.override).toBe(65536)
   await resetWindows(f.engine)
 })
 

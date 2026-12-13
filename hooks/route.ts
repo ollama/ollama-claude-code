@@ -5,7 +5,7 @@ const EFFORT_LEVELS: Effort[] = ['low', 'medium', 'high', 'xhigh', 'max']
 // Reads OLLAMA_HOST as Ollama's envconfig.ConnectableHost does: scheme and
 // port are optional, the default port follows the scheme, a path is dropped,
 // and an unspecified bind address means this computer.
-export function ollamaHost(value = ''): string {
+function ollamaHost(value = ''): string {
   const raw = value.trim()
   if (raw === 'ollama.com') {
     return 'https://ollama.com:443'
@@ -66,7 +66,7 @@ export function parseShow(show: Show): Pick<OllamaModel, 'contextLength' | 'para
   }
 }
 
-type Block = { type: string; text?: string; signature?: string; id?: string; tool_use_id?: string; input_schema?: unknown; allowed_domains?: string[]; blocked_domains?: string[]; cache_control?: { ttl?: string; scope?: string } }
+type Block = { type: string; text?: string; signature?: string; id?: string; tool_use_id?: string; input_schema?: unknown; allowed_domains?: string[]; blocked_domains?: string[] }
 type Message = { role: string; content: string | Block[] }
 type Body = {
   model?: string

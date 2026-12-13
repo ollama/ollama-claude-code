@@ -32,7 +32,7 @@ function overrideKey(connection: Connection, model: string): string {
 type WindowLookup = { window: ModelWindow; info?: OllamaModel | Error }
 
 export async function lookupWindow($: EngineInterface, connection: Connection, model: string, requested?: number | null): Promise<WindowLookup> {
-  if (!model) return { window: { model, endpoint: connection.base, source: 'unknown' } }
+  if (!model) return { window: { model, endpoint: connection.base } }
   const [info, allocation, saved] = await Promise.all([
     showModel($, connection, model).catch(error => error instanceof Error ? error : new Error('Model lookup failed.')),
     connection.base === 'https://ollama.com' || isCloudModel(model) ? undefined : runningContext($, connection, model).catch(() => undefined),
@@ -47,18 +47,14 @@ export async function lookupWindow($: EngineInterface, connection: Connection, m
   const defaultContext = declared && maximum ? Math.min(declared, maximum) : declared
   const override = positive(saved) && (!maximum || saved <= maximum) ? saved : undefined
   const result: ModelWindow = {
-    model, endpoint: connection.base, source: 'unknown',
+    model, endpoint: connection.base,
     ...(maximum ? { maximum } : {}), ...(capacity ? { detected: capacity } : {}), ...(defaultContext ? { defaultContext } : {}),
   }
   const window: ModelWindow = override
-    ? { ...result, override, effective: capacity ? Math.min(override, capacity) : override, source: 'manual' }
-    : capacity ? { ...result, effective: capacity, source: metadata?.isCloud ? 'cloud' : positive(allocation) ? 'running' : 'parameters' }
+    ? { ...result, override, effective: capacity ? Math.min(override, capacity) : override }
+    : capacity ? { ...result, effective: capacity }
     : result
   return { window, info }
-}
-
-export async function readModelWindow($: EngineInterface, connection: Connection, model: string): Promise<ModelWindow> {
-  return (await lookupWindow($, connection, model)).window
 }
 
 async function writeModelWindow($: EngineInterface, connection: Connection, model: string, value: string): Promise<ModelWindow> {

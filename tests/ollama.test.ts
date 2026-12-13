@@ -75,7 +75,6 @@ test('unsupported or unset effort leaves the model default in control', async ()
   const native = { ...body, thinking: { type: 'enabled', budget_tokens: 4096 }, output_config: { effort: 'high' } }
   for (const effort of ['max', undefined] as const) {
     const request = await prepareRequest(engine, native, 'model', effort, local)
-    expect(request.effectiveEffort).toBe('off')
     const sent = JSON.parse(String(request.init.body))
     expect(sent.thinking).toBeUndefined()
     expect(sent.output_config).toBeUndefined()
