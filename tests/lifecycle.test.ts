@@ -1,12 +1,13 @@
 import { expect, test } from 'claude-code/testing'
 import type { EngineInterface } from 'claude-code'
-import { copyChatPreferences, forgetAliasedPreferences, getPreferences, preferenceOwner } from '../hooks/runtime'
-import { DEFAULT_PREFERENCES, loadPreferences, savePreference, savePreferences } from '../hooks/settings'
+import { copyChatPreferences, getPreferences, preferenceOwner } from '../hooks/runtime'
+import { DEFAULT_PREFERENCES, forgetInheritedPreferences, loadPreferences, savePreference, savePreferences } from '../hooks/settings'
 
 const HOST_A = 'local_11111111-1111-4111-8111-111111111111'
 const HOST_B = 'local_22222222-2222-4222-8222-222222222222'
 
 function desktop() {
+  forgetInheritedPreferences()
   let sessionId = 'cli-before-clear'
   let hostId = HOST_A
   let entrypoint = 'claude-desktop'
@@ -18,8 +19,6 @@ function desktop() {
     store: {
       get: async (key: string) => values.has(key) ? structuredClone(values.get(key)) : undefined,
       set: async (key: string, value: unknown) => { writes.push(key); values.set(key, structuredClone(value)) },
-      keys: async () => [...values.keys()],
-      delete: async (key: string) => { values.delete(key) },
     },
   } as EngineInterface
   return {
@@ -30,91 +29,56 @@ function desktop() {
 
 const chosen = { ...DEFAULT_PREFERENCES, enabled: true, mode: 'subagent' as const, model: 'second', subagentEffort: 'high' as const }
 
-test('Desktop process replacement keeps choices through the exact host identity', async () => {
-  const fixture = desktop()
-  const $ = fixture.engine
-  await loadPreferences($, 'cli-before-clear', chosen)
-  expect(await getPreferences($)).toEqual(chosen)
-  fixture.move('cli-after-clear')
-  expect(await getPreferences($)).toEqual(chosen)
-  expect(fixture.values.get('chat-owner-v1:cli-before-clear')).toBe(`desktop:${HOST_A}`)
-  expect(fixture.values.get('chat-owner-v1:cli-after-clear')).toBe(`desktop:${HOST_A}`)
-
-  fixture.move('other-chat', HOST_B)
-  expect(await getPreferences($)).toEqual(DEFAULT_PREFERENCES)
-  expect(fixture.values.has('preferences:other-chat')).toBe(false)
-  const other = await preferenceOwner($, 'other-chat')
-  expect(other).toBe(`desktop:${HOST_B}`)
-  await savePreference($, other, 'mode', 'full')
-  fixture.move('other-chat-after-clear', HOST_B)
-  expect((await getPreferences($)).model).toBe('kimi-k3.1-pro:cloud')
-})
-
-test('Desktop cleanup resumes in batches and preserves the owner and unrelated chats', async () => {
+test('opening an untouched Desktop chat or replacing its process leaves the store empty', async () => {
   const f = desktop()
-  const owner = `desktop:${HOST_A}`
-  await loadPreferences(f.engine, owner, chosen)
-  await loadPreferences(f.engine, 'terminal-chat', { ...chosen, model: 'first' })
-  for (let i = 0; i < 12; i++) {
-    await loadPreferences(f.engine, `old-${i}`, chosen)
-    f.values.set(`chat-owner-v1:old-${i}`, owner)
-  }
-  f.values.set('preferences:old-0:model', { version: 1, value: 'stale' })
-  const remaining = () => [...f.values.keys()].filter(key => key.startsWith('preferences:old-')).length
-  await forgetAliasedPreferences(f.engine)
-  expect(remaining()).toBe(4)
-  await forgetAliasedPreferences(f.engine)
-  expect(remaining()).toBe(0)
-  expect(await getPreferences(f.engine)).toEqual(chosen)
-  f.move('terminal-chat', '', 'cli')
-  expect((await getPreferences(f.engine)).model).toBe('first')
+  expect(await getPreferences(f.engine)).toEqual(DEFAULT_PREFERENCES)
+  f.move('cli-after-clear')
+  expect(await getPreferences(f.engine)).toEqual(DEFAULT_PREFERENCES)
+  expect(f.writes).toEqual([])
 })
 
-test('cleanup leaves recoverable records alone when an alias or its destination is damaged', async () => {
-  const owner = `desktop:${HOST_A}`
-  const target = `preferences:${encodeURIComponent(owner)}`
-  for (const broken of ['alias', 'missing', 'base', 'field', 'unknown']) {
-    const f = desktop()
-    await loadPreferences(f.engine, 'cli-before-clear', chosen)
-    f.values.set('preferences:cli-before-clear:model', { version: 1, value: 'custom' })
-    f.values.set('chat-owner-v1:cli-before-clear', broken === 'alias' ? { owner } : owner)
-    if (broken !== 'missing') await loadPreferences(f.engine, owner)
-    if (broken === 'base') f.values.set(target, { version: 3, value: chosen })
-    if (broken === 'field') f.values.set(`${target}:enabled`, { version: 1, value: 'yes' })
-    if (broken === 'unknown') f.values.set('preferences:cli-before-clear:future', true)
-    const before = [...f.values]
-    await forgetAliasedPreferences(f.engine)
-    expect([...f.values]).toEqual(before)
-    if (broken === 'missing') expect(await getPreferences(f.engine)).toEqual({ ...chosen, model: 'custom' })
-  }
-})
-
-test('CLI resume follows the saved Desktop alias and updates the same choices', async () => {
-  const fixture = desktop()
-  const $ = fixture.engine
-  await loadPreferences($, 'cli-before-clear', chosen)
-  await getPreferences($)
-  fixture.move('cli-before-clear', '', 'cli')
-  const owner = await preferenceOwner($, 'cli-before-clear')
-  expect(owner).toBe(`desktop:${HOST_A}`)
-  await savePreference($, owner, 'enabled', false)
-  fixture.move('cli-new-process')
+test('Desktop saves to the logical chat and a CLI resume follows that mapping', async () => {
+  const f = desktop()
+  const $ = f.engine
+  const owner = await preferenceOwner($, 'cli-before-clear', true)
+  await savePreferences($, owner, chosen)
+  expect(f.values.get('chat-owner-v1:cli-before-clear')).toBe(`desktop:${HOST_A}`)
+  expect(f.values.has('preferences:cli-before-clear')).toBe(false)
+  await savePreference($, 'unrelated', 'model', 'different-default')
+  const before = f.writes.length
+  f.move('cli-after-clear')
+  expect(await getPreferences($)).toEqual(chosen)
+  f.move('other-chat', HOST_B)
+  expect((await getPreferences($)).model).toBe('different-default')
+  f.move('cli-before-clear', '', 'cli')
+  expect(await getPreferences($)).toEqual(chosen)
+  expect(f.writes).toHaveLength(before)
+  await savePreference($, await preferenceOwner($, 'cli-before-clear'), 'enabled', false)
+  f.move('cli-new-process')
   expect(await getPreferences($)).toEqual({ ...chosen, enabled: false })
+})
+
+test('a missing Desktop record can read existing CLI choices without rewriting them', async () => {
+  const f = desktop()
+  f.values.set('chat-owner-v1:cli-before-clear', `desktop:${HOST_A}`)
+  f.values.set('preferences:cli-before-clear', { version: 2, value: chosen })
+  expect(await getPreferences(f.engine)).toEqual(chosen)
+  expect(f.writes).toEqual([])
 })
 
 test('a stale callback owner is never attached to the currently open Desktop chat', async () => {
   const fixture = desktop()
   const $ = fixture.engine
-  await loadPreferences($, 'unmapped-old-cli', chosen)
+  fixture.values.set('preferences:unmapped-old-cli', { version: 2, value: chosen })
   fixture.move('current-cli', HOST_B)
   const current = { ...DEFAULT_PREFERENCES, model: 'current-chat-model' }
-  await loadPreferences($, 'current-cli', current)
+  fixture.values.set('preferences:current-cli', { version: 2, value: current })
   expect(await getPreferences($)).toEqual(current)
   const staleOwner = await preferenceOwner($, 'unmapped-old-cli')
   expect(staleOwner).toBe('unmapped-old-cli')
   await savePreference($, staleOwner, 'model', 'old-chat-edit')
   expect(fixture.values.has('chat-owner-v1:unmapped-old-cli')).toBe(false)
-  expect(fixture.values.get('chat-owner-v1:current-cli')).toBe(`desktop:${HOST_B}`)
+  expect(fixture.values.has('chat-owner-v1:current-cli')).toBe(false)
   expect(await getPreferences($)).toEqual(current)
   expect((await loadPreferences($, 'unmapped-old-cli')).model).toBe('old-chat-edit')
 })
@@ -134,10 +98,12 @@ test('a damaged saved Desktop alias is rejected without replacing it', async () 
 test('branching a Desktop chat carries its pinned model into the new host session', async () => {
   const fixture = desktop()
   const $ = fixture.engine
-  const owner = await preferenceOwner($, 'cli-before-clear')
+  const owner = await preferenceOwner($, 'cli-before-clear', true)
   await savePreferences($, owner, chosen)
   await savePreference($, 'unrelated', 'model', 'different-default')
+  const before = fixture.writes.length
   fixture.move('branch-cli', HOST_B)
   expect(await copyChatPreferences($, 'cli-before-clear', 'branch-cli')).toEqual(chosen)
   expect(await getPreferences($)).toEqual(chosen)
+  expect(fixture.writes).toHaveLength(before)
 })

@@ -1,10 +1,10 @@
 import type { EngineInterface, Register } from 'claude-code'
-import { loadPreferences, savePreferences } from './settings'
+import { forgetInheritedPreferences, loadPreferences, savePreferences } from './settings'
 import type { OllamaModel, Preferences, ViewState } from '../types'
 import { getConnection, saveConnection, UnsupportedModelError } from './ollama'
 import { loadModels } from './discovery'
 import {
-  copyChatPreferences, forgetAliasedPreferences, getPreferences, invalidatePreferences, notice,
+  copyChatPreferences, getPreferences, invalidatePreferences, notice,
   preferenceOwner, preferenceRevision, preferencesForRender, readView, rememberClear, updateView,
 } from './runtime'
 import { modeLabels, renderUI } from './ui'
@@ -84,7 +84,7 @@ async function persist($: EngineInterface, patch: Partial<Preferences>, owner?: 
   if (selection && ((connection && sessionId !== await $.session.id()) || selection !== selectionVersion)) return getPreferences($)
   if (prepared?.info instanceof UnsupportedModelError) throw prepared.info
   invalidatePreferences()
-  const savedOwner = await preferenceOwner($, sessionId)
+  const savedOwner = await preferenceOwner($, sessionId, true)
   try {
     const preferences = await savePreferences($, savedOwner, patch)
     if (await $.session.id() === sessionId) {
@@ -158,7 +158,6 @@ export const register: Register = on => {
     const started = await next(e)
     await $.command.register({ name: 'ollama', description: 'Configure Ollama for this chat', argumentHint: '[model [MODEL] | full | subagent | off]', immediate: true })
     await refresh($).catch(() => undefined)
-    void forgetAliasedPreferences($).catch(() => undefined)
     return started
   })
 
@@ -180,6 +179,7 @@ export const register: Register = on => {
       refreshVersion++
     }
     if (e.reason === 'clear') rememberClear(e.sessionId)
+    else forgetInheritedPreferences()
     forgetChat(e.sessionId)
     await resetWindows($).catch(() => undefined)
     return next(e)

@@ -1,6 +1,6 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
-import { copyPreferences, forgetRedundantPreferences, loadPreferences, DEFAULT_PREFERENCES } from './settings'
+import { loadPreferences, DEFAULT_PREFERENCES } from './settings'
 import type { Preferences, ViewState } from '../types'
 export type { ViewState } from '../types'
 
@@ -20,9 +20,9 @@ function desktopOwner(value: unknown): value is string {
   return typeof value === 'string' && /^desktop:local_[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(value)
 }
 
-// Desktop keeps a logical chat while /clear replaces its CLI process. Persist
-// an alias so that Desktop and a later CLI resume resolve the same preferences.
-export async function preferenceOwner($: EngineInterface, sessionId: string): Promise<string> {
+// Desktop keeps a logical chat while /clear replaces its CLI process. Only
+// record the mapping for a later CLI resume when the user saves a setting.
+export async function preferenceOwner($: EngineInterface, sessionId: string, saving = false): Promise<string> {
   const key = `chat-owner-v1:${encodeURIComponent(sessionId)}`
   const saved = await $.store.get(key)
   if (saved !== undefined) {
@@ -33,41 +33,14 @@ export async function preferenceOwner($: EngineInterface, sessionId: string): Pr
   const hostId = await $.env.get('CLAUDE_CODE_HOST_SESSION_ID')
   const owner = `desktop:${hostId}`
   if (!desktopOwner(owner)) return sessionId
-  await copyPreferences($, sessionId, owner)
-  await $.store.set(key, owner)
+  if (saving) await $.store.set(key, owner)
   return owner
-}
-
-// Earlier versions left a copy under each Desktop process ID. Each delete
-// rewrites the whole store, so retire only a small batch after startup.
-export async function forgetAliasedPreferences($: EngineInterface): Promise<void> {
-  const keys = new Set(await $.store.keys())
-  const copies = new Map<string, Set<string>>()
-  for (const name of keys) {
-    if (!name.startsWith('preferences:')) continue
-    const id = name.split(':')[1]
-    if (!id || !keys.has(`chat-owner-v1:${id}`)) continue
-    if (!copies.has(id)) copies.set(id, new Set())
-    copies.get(id)!.add(name)
-  }
-  let remaining = 8
-  for (const [id, names] of copies) {
-    try {
-      const source = decodeURIComponent(id)
-      if (source.startsWith('desktop:')) continue
-      const owner = await $.store.get(`chat-owner-v1:${id}`)
-      if (!desktopOwner(owner) || !keys.has(`preferences:${encodeURIComponent(owner)}`)) continue
-      if (await forgetRedundantPreferences($, source, owner, names) && --remaining === 0) break
-    } catch {
-      // Malformed IDs, unreadable settings and interrupted cleanup can wait.
-    }
-  }
 }
 
 export async function copyChatPreferences($: EngineInterface, sourceId: string, targetId: string): Promise<Preferences> {
   const source = await preferenceOwner($, sourceId)
-  await copyPreferences($, source, targetId)
-  return loadPreferences($, await preferenceOwner($, targetId))
+  const target = await preferenceOwner($, targetId)
+  return loadPreferences($, target, source)
 }
 
 async function readPreferences($: EngineInterface, sessionId: string): Promise<Preferences> {
@@ -78,8 +51,7 @@ async function readPreferences($: EngineInterface, sessionId: string): Promise<P
     return preferences
   }
   const owner = await preferenceOwner($, sessionId)
-  // Recover a missing alias destination from the original before using defaults.
-  return owner === sessionId ? loadPreferences($, owner) : copyPreferences($, sessionId, owner)
+  return loadPreferences($, owner, sessionId)
 }
 
 // Redraws reuse the most recent durable read. Prompts and new runs

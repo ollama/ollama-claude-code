@@ -114,31 +114,32 @@ async function readDefaults($: EngineInterface): Promise<SavedPreferences> {
   }
 }
 
-export async function forgetRedundantPreferences($: EngineInterface, sessionId: string, owner: string, names: Set<string>): Promise<boolean> {
-  const base = key(sessionId)
-  const records = storedFields.map(field => `${base}:${field}`).filter(name => names.has(name))
-  if (!names.has(base) || names.size !== records.length + 1 || !await readStored($, owner)) return false
-  for (const name of records) await $.store.delete(name)
-  await $.store.delete(base)
-  return true
+// Keep the active chat's starting choices stable if a different chat changes
+// the defaults. Preserve a null model so the first mode change still follows it.
+let inherited: { id: string; value?: SavedPreferences } | undefined
+
+export function forgetInheritedPreferences(): void {
+  inherited = undefined
 }
 
-async function loadSaved($: EngineInterface, sessionId: string, defaults?: SavedPreferences, sourceId?: string): Promise<SavedPreferences> {
-  const release = await lock(`chat:${key(sessionId)}`)
+export async function loadPreferences($: EngineInterface, sessionId: string, sourceId?: string): Promise<Preferences> {
+  const chatKey = key(sessionId)
+  // An in-flight read from a previous chat must not replace the new chat's choices.
+  const parent = sourceId && inherited?.id === sourceId ? inherited.value : undefined
+  if (inherited?.id !== sessionId) inherited = { id: sessionId }
+  const chat = inherited
+  const release = await lock(`chat:${chatKey}`)
   try {
     const saved = await readStored($, sessionId)
-    if (saved) return saved
-    const source = sourceId && sourceId !== sessionId ? await readStored($, sourceId) : undefined
-    const seed = source ?? (defaults === undefined ? await readDefaults($) : preferenceRecord({ version: 2, value: defaults }).value)
-    await $.store.set(key(sessionId), { version: 2, value: seed })
-    return seed
+    if (saved) return effectivePreferences(saved)
+    if (!chat.value) {
+      const source = sourceId && sourceId !== sessionId ? await readStored($, sourceId) : undefined
+      chat.value = source ?? parent ?? await readDefaults($)
+    }
+    return effectivePreferences(chat.value)
   } finally {
     release()
   }
-}
-
-export async function loadPreferences($: EngineInterface, sessionId: string, defaults?: Preferences): Promise<Preferences> {
-  return effectivePreferences(await loadSaved($, sessionId, defaults))
 }
 
 export async function savePreference<K extends keyof Preferences>($: EngineInterface, sessionId: string, field: K, value: Preferences[K]): Promise<Preferences> {
@@ -153,16 +154,15 @@ export async function savePreferences($: EngineInterface, sessionId: string, pat
   const edits = fields.filter(field => Object.hasOwn(patch, field)).map(field => ({ field, value: patch[field] }))
   if (edits.some(({ field, value }) => !validField(field, value) || field === 'model' && typeof value === 'string' && !value.trim())) throw new Error('Invalid chat preference changes.')
   const chatKey = key(sessionId)
+  const chat = inherited?.id === sessionId ? inherited : undefined
   const releaseDefaults = await lock('defaults')
   const releaseChat = await lock(`chat:${chatKey}`)
   try {
     // Validate the default record before any write: damaged values are never
     // replaced, even when this existing chat does not need them for seeding.
     const defaults = await readDefaults($)
-    let saved = await readStored($, sessionId)
-    if (!saved) {
-      saved = defaults
-      await $.store.set(chatKey, { version: 2, value: saved })
+    if (!await readStored($, sessionId)) {
+      await $.store.set(chatKey, { version: 2, value: chat?.value ?? defaults })
     }
     // Preserve unrelated field records, including edits from another process.
     // A patch is not a storage transaction: never roll back successful fields.
@@ -192,10 +192,4 @@ export async function savePreferences($: EngineInterface, sessionId: string, pat
     releaseChat()
     releaseDefaults()
   }
-}
-
-export async function copyPreferences($: EngineInterface, sourceId: string, targetId: string): Promise<Preferences> {
-  // Only consult the source if the destination needs seeding. A Desktop
-  // process with no record of its own gets none.
-  return effectivePreferences(await loadSaved($, targetId, undefined, sourceId))
 }

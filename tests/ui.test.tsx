@@ -25,6 +25,7 @@ function setup(on: On, initialState = initial, entrypoint?: string) {
   let fetch: Hook<'http.fetch'> = () => { throw new Error('Offline fixture') }
   on('http.fetch', ($, e, next) => fetch($, e, next))
   on('session.id', () => ({ value: sessionId }))
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
   on('env.get', (_, e) => ({ value: e.name === 'CLAUDE_CODE_ENTRYPOINT' ? entrypoint : undefined }))
   on('state.get', async (_, e, next) => {
     const result = await next(e)
@@ -70,6 +71,28 @@ test('startup drops request and discovery caches without reading them or changin
   expect(f.reads).not.toContain(legacy)
   expect(f.reads.some(key => key.startsWith('model-discovery-'))).toBe(false)
   expect([...f.values]).toEqual(before)
+})
+
+test('a new chat keeps its defaults in memory until a user edits its settings', async ($, on) => {
+  const f = setup(on)
+  f.session('untouched')
+  const defaults = { enabled: false, mode: 'full', model: 'first' }
+  f.values.set('preference-defaults-v1', { version: 2, value: defaults })
+  on('store.keys', () => ({ value: [...f.values.keys()] }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  await $.session.start({ cwd: '/project', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ plugin: 'ollama', surface: 'terminal', component: 'AbovePrompt', requestId: 'untouched', props })
+  await ui.press({ key: 'settings' })
+  f.values.set('preference-defaults-v1', { version: 2, value: { ...defaults, enabled: true, model: 'second' } })
+  await $.prompt.submit({ text: 'hello', wait: false, origin: { kind: 'composer' } })
+  await ui.redraw(props)
+  expect(f.state().preferences).toEqual(defaults)
+  expect(f.writes).toEqual([])
+  await $.command.run({ command: 'ollama', args: 'subagent', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
+  expect(f.state().preferences).toEqual({ ...defaults, enabled: true, mode: 'subagent' })
+  expect(f.values.get('preferences:untouched')).toEqual({ version: 2, value: defaults })
+  await ui.unmount()
 })
 
 test('Ollama commands leave the native model selection alone', async ($, on) => {
@@ -421,7 +444,8 @@ test('native new alias keeps the current chat’s model even when another chat s
   const ui = await $.ui.mount({ plugin: 'ollama', surface: 'desktop', component: 'AbovePrompt', requestId: 'cleared', props })
   expect(await ui.find({ key: 'compact-mode' })).toBeDefined()
   await ui.press({ key: 'settings' })
-  expect(fixture.values.get('preferences:after-new')).toEqual({ version: 2, value: initial.preferences })
+  expect(fixture.values.has('preferences:after-new')).toBe(false)
+  expect(fixture.state().preferences).toEqual(initial.preferences)
   expect(fixture.state().notice).toBe('')
   expect(requested).toContain('http://saved-ollama:11434/api/show')
   expect(requested.some(url => url.endsWith('/api/tags'))).toBe(false)

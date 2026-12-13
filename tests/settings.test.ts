@@ -1,10 +1,11 @@
 import { expect, test } from 'claude-code/testing'
 import type { EngineInterface } from 'claude-code'
-import { copyPreferences, DEFAULT_PREFERENCES, loadPreferences, savePreference, savePreferences } from '../hooks/settings'
+import { DEFAULT_PREFERENCES, forgetInheritedPreferences, loadPreferences, savePreference, savePreferences } from '../hooks/settings'
 
 // Keep the external store boundary deterministic, while exercising the real
 // validation, initialization, serialization, and persistence logic.
 function storage() {
+  forgetInheritedPreferences()
   const values = new Map<string, unknown>()
   const writes: string[] = []
   let failedKey = ''
@@ -48,7 +49,7 @@ test('automatic models follow the mode through Off, other edits, and new or bran
   expect(values.has('preferences:source:model')).toBe(false)
   const source = await loadPreferences(engine, 'source')
   expect(await loadPreferences(engine, 'fresh')).toEqual(source)
-  expect(await copyPreferences(engine, 'source', 'branch')).toEqual(source)
+  expect(await loadPreferences(engine, 'branch', 'source')).toEqual(source)
   for (const id of ['fresh', 'branch', 'source']) {
     expect((await savePreferences(engine, id, { enabled: true, mode: 'subagent' })).model).toBe('inkling-2-small:cloud')
   }
@@ -78,7 +79,7 @@ test('reading per-mode settings leaves them untouched until the user selects one
   expect(await loadPreferences(engine, 'old')).toEqual({ enabled: false, mode: 'subagent', model: 'edited-worker', fullEffort: 'high', subagentEffort: 'low' })
   expect(writes).toEqual([])
   expect(await loadPreferences(engine, 'fresh')).toMatchObject({ enabled: false, model: 'old-main' })
-  expect(writes).toEqual(['preferences:fresh'])
+  expect(writes).toEqual([])
   expect((await savePreference(engine, 'old', 'mode', 'full')).model).toBe('old-main')
   await savePreference(engine, 'old', 'model', 'shared-choice')
   await savePreference(engine, 'old', 'mode', 'subagent')
@@ -145,29 +146,52 @@ test('the latest explicit chat configuration seeds new chats without mixing othe
   const { engine: $ } = storage()
   const first = { ...DEFAULT_PREFERENCES, enabled: true, model: 'first-choice' }
   const second = { ...DEFAULT_PREFERENCES, model: 'second-choice', subagentEffort: 'high' as const }
-  await loadPreferences($, 'first', first)
-  await loadPreferences($, 'second', second)
+  await savePreferences($, 'first', first)
+  await savePreferences($, 'second', second)
   await Promise.all([
     savePreference($, 'first', 'model', 'first-edited'),
     savePreference($, 'second', 'mode', 'subagent'),
   ])
   const latest = { ...second, mode: 'subagent' as const }
+  expect(await loadPreferences($, 'first')).toEqual({ ...first, model: 'first-edited' })
   expect(await loadPreferences($, 'new')).toEqual(latest)
-  expect(await loadPreferences($, 'first', second)).toEqual({ ...first, model: 'first-edited' })
   await savePreferences($, 'second', { enabled: false, subagentEffort: 'medium' })
-  expect(await loadPreferences($, 'next')).toEqual({ ...latest, enabled: false, subagentEffort: 'medium' })
   expect(await loadPreferences($, 'new')).toEqual(latest)
+  forgetInheritedPreferences()
+  expect(await loadPreferences($, 'new')).toEqual({ ...latest, enabled: false, subagentEffort: 'medium' })
 })
 
-test('branching copies choices once without publishing them as new defaults', async () => {
-  const { engine } = storage()
+test('a late read from another chat cannot change the active model before the first edit', async () => {
+  const { engine, store, values } = storage()
+  const read = store.get
+  let release!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  store.get = async key => {
+    if (key === 'preferences:previous') await pending
+    return read(key)
+  }
+  const previous = loadPreferences(engine, 'previous')
+  expect(await loadPreferences(engine, 'active')).toEqual(DEFAULT_PREFERENCES)
+  values.set('preference-defaults-v1', { version: 2, value: { ...DEFAULT_PREFERENCES, model: 'unrelated' } })
+  release()
+  await previous
+  expect((await savePreference(engine, 'active', 'mode', 'full')).model).toBe('kimi-k3.1-pro:cloud')
+})
+
+test('a branch inherits the source in memory until its first edit', async () => {
+  const { engine, values, writes } = storage()
   const old = { ...DEFAULT_PREFERENCES, model: 'old-chat' }
-  await loadPreferences(engine, 'old', old)
+  await savePreferences(engine, 'old', old)
   await savePreference(engine, 'chosen', 'model', 'new-worker')
-  expect(await copyPreferences(engine, 'old', 'branch')).toEqual(old)
-  expect((await loadPreferences(engine, 'fresh')).model).toBe('new-worker')
+  const before = writes.length
+  expect(await loadPreferences(engine, 'branch', 'old')).toEqual(old)
+  expect(writes).toHaveLength(before)
   await savePreference(engine, 'old', 'model', 'new-choice')
-  expect(await copyPreferences(engine, 'old', 'branch')).toEqual(old)
+  expect(await loadPreferences(engine, 'branch')).toEqual(old)
+  expect(values.has('preferences:branch')).toBe(false)
+  await savePreference(engine, 'branch', 'enabled', false)
+  forgetInheritedPreferences()
+  expect(await loadPreferences(engine, 'branch')).toEqual({ ...old, enabled: false })
   expect((await loadPreferences(engine, 'old')).model).toBe('new-choice')
 })
 
@@ -192,7 +216,7 @@ test('malformed or unreadable defaults cannot be overwritten by explicit saves',
   const store = storage()
   const $ = store.engine
   const own = { ...DEFAULT_PREFERENCES, model: 'own-chat' }
-  await loadPreferences($, 'one', own)
+  store.values.set('preferences:one', { version: 2, value: own })
   for (const damaged of [null, { version: 3, value: own }, { version: 1, value: { ...own, mode: 'router' } }]) {
     store.values.set('preference-defaults-v1', damaged)
     expect(await rejected(savePreference($, 'one', 'model', 'replacement'))).toBe(true)
@@ -203,8 +227,8 @@ test('malformed or unreadable defaults cannot be overwritten by explicit saves',
   store.unreadable('preference-defaults-v1')
   expect(await rejected(savePreference($, 'one', 'enabled', true))).toBe(true)
   expect(await rejected(loadPreferences($, 'unreadable'))).toBe(true)
-  expect(await loadPreferences($, 'explicit-copy', own)).toEqual(own)
-  expect(store.writes).toEqual(['preferences:one', 'preferences:explicit-copy'])
+  expect(await loadPreferences($, 'explicit-copy', 'one')).toEqual(own)
+  expect(store.writes).toEqual([])
 })
 
 test('invalid patches are rejected before writing any valid field', async () => {
@@ -252,9 +276,15 @@ test('patch publication rereads unrelated durable edits instead of overwriting t
   expect(await loadPreferences($, 'fresh')).toEqual(expected)
 })
 
-test('seeding a chat leaves single-model defaults untouched', async () => {
+test('opening chats with Ollama off creates no records and preserves automatic model selection', async () => {
   const { engine, values, writes } = storage()
   values.set('preference-defaults-v1', { version: 2, value: { enabled: false, mode: 'full', model: null } })
-  expect(await loadPreferences(engine, 'fresh')).toEqual({ enabled: false, mode: 'full', model: 'kimi-k3.1-pro:cloud' })
-  expect(writes).toEqual(['preferences:fresh'])
+  for (let i = 0; i < 20; i++) {
+    expect(await loadPreferences(engine, 'chat-' + i)).toEqual({ enabled: false, mode: 'full', model: 'kimi-k3.1-pro:cloud' })
+  }
+  expect(writes).toEqual([])
+  expect(values.size).toBe(1)
+  values.set('preference-defaults-v1', { version: 2, value: DEFAULT_PREFERENCES })
+  expect(await savePreference(engine, 'chat-19', 'mode', 'subagent')).toEqual({ ...DEFAULT_PREFERENCES, enabled: false })
+  expect(values.get('preferences:chat-19')).toMatchObject({ value: { model: null } })
 })
