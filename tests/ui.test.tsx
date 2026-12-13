@@ -114,6 +114,12 @@ test('Ollama commands leave the native model selection alone', async ($, on) => 
   const run = (command: string, args: string) => $.command.run({
     command, args, origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 },
   })
+  for (const args of ['off extra', 'full extra', 'subagent extra', 'never', 'status']) {
+    const result = await run('ollama', args)
+    expect(result.exitCode).toBe(1)
+    expect(result.text).toContain('Use /ollama')
+  }
+  expect(f.writes).toEqual([])
   await run('ollama', 'off')
   await run('ollama', 'model second')
   expect(f.state().preferences).toMatchObject({ enabled: false, model: 'second' })
@@ -391,7 +397,7 @@ test('the bar warns only after a routed answer without an Ollama request', async
   await ui.unmount()
 })
 
-test('only enabled chats with Agent get a system hint and submitted messages stay unchanged', async ($, on) => {
+test('routing leaves the system prompt and user context unchanged in all modes', async ($, on) => {
   const f = setup(on)
   const base = { id: 'base', text: 'Host instructions', scope: 'shared' as const }
   const prompt = { model: 'claude-native', promptModel: 'claude-native', surfaces: [], outputStyle: null, traits: [] }
@@ -405,14 +411,7 @@ test('only enabled chats with Agent get a system hint and submitted messages sta
     await $.prompt.submit({ text: 'hello', wait: false, origin: { kind: 'composer' }, context: ['Other context'] })
     expect(received.at(-1)).toEqual(['Other context'])
     expect((await $.prompt.compose({ ...prompt, tools: ['Read'] })).sections).toEqual([base])
-    const { sections } = await $.prompt.compose({ ...prompt, tools: ['Agent'] })
-    expect(sections[0]).toEqual(base)
-    expect(sections).toHaveLength(mode === 'off' ? 1 : 2)
-    if (mode !== 'off') {
-      expect(sections[1]?.scope).toBe('session')
-      expect(sections[1]?.text).toContain('native Agent tool')
-      expect(sections[1]?.text).not.toContain('private-model-name')
-    }
+    expect((await $.prompt.compose({ ...prompt, tools: ['Agent'] })).sections).toEqual([base])
   }
 })
 

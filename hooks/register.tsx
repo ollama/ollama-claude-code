@@ -218,11 +218,10 @@ export const register: Register = on => {
       }
       let preferences: Preferences
       if (command === 'model') preferences = await persist($, { model: rest.join(' ') })
-      else if (command === 'off' || command === 'never') preferences = await persist($, { enabled: false })
-      else if (command === 'full' || command === 'subagent') {
-        if (rest.length) throw new Error('Choose a model with /ollama model MODEL. Use /ollama full or /ollama subagent to switch modes.')
+      else if (!rest.length && command === 'off') preferences = await persist($, { enabled: false })
+      else if (!rest.length && (command === 'full' || command === 'subagent')) {
         preferences = await persist($, { mode: command, enabled: true })
-      } else return { text: 'Use /ollama model [MODEL], /ollama full, /ollama subagent, or /ollama off.', isTextDisplayOnly: true }
+      } else throw new Error('Use /ollama model [MODEL], /ollama full, /ollama subagent, or /ollama off.')
       if (await $.env.get('CLAUDE_CODE_ENTRYPOINT') === 'claude-desktop') return {}
       if (command === 'model') return { text: `Ollama model · ${preferences.model}`, isTextDisplayOnly: true }
       if (!preferences.enabled) return { text: 'Ollama off · Claude runs this chat and its subagents.', isTextDisplayOnly: true }
@@ -230,17 +229,6 @@ export const register: Register = on => {
     } catch (error) { return { text: message(error), isTextDisplayOnly: true, exitCode: 1 } }
   })
 
-  on('prompt.compose', async ($, e, next) => {
-    const composed = await next(e)
-    if (!e.tools.includes('Agent') || await isLaunched($)) return composed
-    const owner = await $.session.id()
-    const preferences = await preferencesForRender($, owner).catch(() => undefined)
-    if (!preferences?.enabled || composed.sections.some(section => section.id === 'ollama:routing')) return composed
-    return { ...composed, sections: [...composed.sections, {
-      id: 'ollama:routing', scope: 'session' as const,
-      text: 'Use the native Agent tool for subagents. Omit its model argument to inherit Ollama routing.',
-    }] }
-  })
   on('prompt.submit', async ($, e, next) => {
     if (await isLaunched($)) return next(e)
     const owner = await $.session.id()

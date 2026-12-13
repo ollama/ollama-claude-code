@@ -1,7 +1,5 @@
 import { expect, test } from 'claude-code/testing'
 
-const prompt = { model: 'launcher-choice', promptModel: 'launcher-choice', surfaces: [], tools: ['Agent'], outputStyle: null, traits: [] }
-
 for (const [name, host, provider] of [
   ['default server', undefined, 'http://127.0.0.1:11434'],
   ['custom server', 'https://ollama.example:9443/ollama', 'https://ollama.example:9443/ollama'],
@@ -17,8 +15,6 @@ for (const [name, host, provider] of [
     on('command.register', (_, e, next) => { effects.push(e.name); return next(e) })
     on('session.start', (_, e) => ({ cwd: e.cwd }))
     on('command.run', { command: 'ollama' }, () => ({ text: 'host command handler' }))
-    const sections = [{ id: 'host', text: 'Original system prompt', scope: 'shared' as const }]
-    on('prompt.compose', () => ({ sections }))
     let context: readonly string[] | undefined
     on('prompt.submit', (_, e) => { context = e.context; return { text: e.text } })
     on('http.fetch', (_, e) => {
@@ -28,7 +24,6 @@ for (const [name, host, provider] of [
 
     await $.session.start({ cwd: '/project', surface: 'terminal', isInteractive: true })
     expect((await $.command.run({ command: 'ollama', args: 'full', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })).text).toBe('host command handler')
-    expect((await $.prompt.compose(prompt)).sections).toEqual(sections)
     await $.prompt.submit({ text: 'hello', wait: false, origin: { kind: 'composer' }, context: ['launcher context'] })
     expect(context).toEqual(['launcher context'])
     const ui = await $.ui.mount({ plugin: 'ollama', component: 'AbovePrompt', surface: 'terminal', requestId: 'launcher',
@@ -43,9 +38,13 @@ test('a different host-managed provider can still use the mod', async ($, on) =>
   on('env.get', (_, e) => ({ value: e.name === 'CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST' ? '1'
     : e.name === 'ANTHROPIC_BASE_URL' ? 'https://provider.example' : undefined }))
   on('session.id', () => ({ value: 'provider-chat' }))
-  on('store.get', (_, e) => ({ value: e.key === 'preferences:provider-chat'
-    ? { version: 1, value: { enabled: true, mode: 'full', model: 'configured' } } : undefined }))
-  on('prompt.compose', () => ({ sections: [] }))
-  const { sections } = await $.prompt.compose(prompt)
-  expect(sections.some(section => section.text.includes('native Agent tool'))).toBe(true)
+  on('store.get', () => ({ value: undefined }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  const registered: string[] = []
+  on('command.register', (_, e) => {
+    registered.push(e.name)
+    return { value: { command: e.name } }
+  })
+  await $.session.start({ cwd: '/project', surface: 'terminal', isInteractive: true })
+  expect(registered).toEqual(['ollama'])
 })
