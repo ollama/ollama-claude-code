@@ -97,6 +97,7 @@ test('a new chat keeps its defaults in memory until a user edits its settings', 
 
 test('Ollama commands leave the native model selection alone', async ($, on) => {
   const f = setup(on)
+  f.http(() => ({ value: { status: 200, ok: true, headers: {}, text: '{"capabilities":["tools"]}' } }))
   const commands: string[] = []
   on('command.run', { command: 'model' }, (_, e) => { commands.push(e.args); return { text: 'Native' } })
   on('classic.PostModelSwitch', () => ({}))
@@ -119,12 +120,15 @@ test('selecting a local tag checks it once, rejects incompatible models and keep
   const endpoint = 'http://check-selection:11434'
   const f = setup(on, { ...initial, endpoint, models: [] })
   const checked: string[] = []
+  let listed = true
+  let removed = false
   f.http((_, e) => {
     let response: unknown = { models: [] }
-    if (e.url === endpoint + '/api/tags') response = { models: [{ name: 'first' }, { name: 'second' }, { name: 'incompatible' }] }
+    if (listed && e.url === endpoint + '/api/tags') response = { models: [{ name: 'first' }, { name: 'second' }, { name: 'incompatible' }] }
     if (e.url === endpoint + '/api/show') {
       const { model } = JSON.parse(String(e.init?.body))
       checked.push(model)
+      if (removed) return { value: { status: 404, ok: false, headers: {}, text: '{}' } }
       response = model === 'incompatible' ? { capabilities: ['tools', 'decision'] }
         : { capabilities: ['tools'], thinking: { values: ['low', 'high'] } }
     }
@@ -152,11 +156,41 @@ test('selecting a local tag checks it once, rejects incompatible models and keep
   expect(f.state().preferences.model).toBe('second')
   expect(f.state().notice).toBe('')
   expect((await ui.find({ key: 'effort' }))?.props.value).toBe('high')
+  listed = false
   await f.clock.advance(300000)
   await open()
+  expect(f.state().models.map(row => row.name)).toEqual(['second'])
   await ui.press({ key: 'model' })
   expect((await ui.find({ key: 'effort' }))?.props.value).toBe('high')
   expect(checked).toEqual(['first', 'incompatible', 'second'])
+  removed = true
+  await ui.press({ key: 'advanced' })
+  await ui.press({ key: 'refresh' })
+  await f.clock.settle()
+  expect(f.state().models).toEqual([])
+  expect(f.state().preferences.model).toBe('second')
+  await ui.unmount()
+})
+
+test('a missing model changes neither this chat nor the default through the command or picker', async ($, on) => {
+  const f = setup(on, { ...initial, endpoint: 'http://missing:11434' })
+  const defaults = { version: 2, value: initial.preferences }
+  f.values.set('preference-defaults-v1', defaults)
+  f.http((_, e) => ({ value: e.url.endsWith('/api/show')
+    ? { status: 404, ok: false, headers: {}, text: '{"error":"missing"}' }
+    : { status: 200, ok: true, headers: {}, text: '{"models":[{"name":"gone","capabilities":["tools"]}]}' } }))
+  const result = await $.command.run({ command: 'ollama', args: 'model gone' } as Parameters<typeof $.command.run>[0])
+  expect(result.exitCode).toBe(1)
+  expect(result.text).toContain('could not find')
+  const ui = await $.ui.mount({ plugin: 'ollama', surface: 'terminal', component: 'AbovePrompt', requestId: 'missing', props })
+  await ui.press({ key: 'settings' })
+  await ui.press({ key: 'model' })
+  await f.clock.settle()
+  await ui.press({ key: 'model-option-gone' })
+  expect(f.state().notice).toContain('could not find')
+  expect(f.state().preferences.model).toBe('first')
+  expect(f.values.get('preference-defaults-v1')).toEqual(defaults)
+  expect(f.writes).toEqual([])
   await ui.unmount()
 })
 
@@ -199,9 +233,11 @@ test('Off makes no startup or native picker requests and still discovers models 
   await $.classic.SessionStart({ source: 'startup', session_id: 'ui-test' })
   const args = { origin: { kind: 'composer' }, args: '' } as Parameters<typeof $.command.run>[0]
   await $.command.run({ ...args, command: 'model' })
-  await $.command.run({ ...args, command: 'ollama', args: 'model first' })
   await f.clock.settle()
   expect(requests).toEqual([])
+  await $.command.run({ ...args, command: 'ollama', args: 'model first' })
+  expect(requests).toContain(`${endpoint}/api/show`)
+  expect(requests).not.toContain(`${endpoint}/api/tags`)
   await $.command.run({ ...args, command: 'ollama', args: 'model' })
   await f.clock.settle()
   expect(requests).toContain(`${endpoint}/api/tags`)
@@ -505,7 +541,7 @@ test('a control drawn in the previous chat cannot change the resumed chat', asyn
   await fixture.clock.settle()
   fixture.session('resumed')
   await old.press({ key: 'model-option-second' })
-  expect(fixture.values.get('preferences:ui-test:model')).toEqual({ version: 1, value: 'second' })
+  expect(fixture.writes).toEqual([])
   expect(fixture.values.get('preferences:resumed')).toEqual({ version: 1, value: resumed })
   expect(fixture.values.has('preferences:resumed:model')).toBe(false)
   const current = await $.ui.mount({ plugin: 'ollama', surface: 'desktop', component: 'AbovePrompt', requestId: 'resumed-chat', props })

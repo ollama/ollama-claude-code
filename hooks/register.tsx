@@ -1,7 +1,7 @@
 import type { EngineInterface, Register } from 'claude-code'
 import { forgetInheritedPreferences, loadPreferences, savePreferences } from './settings'
 import type { OllamaModel, Preferences, ViewState } from '../types'
-import { getConnection, saveConnection, UnsupportedModelError } from './ollama'
+import { getConnection, saveConnection } from './ollama'
 import { loadModels } from './discovery'
 import {
   getPreferences, invalidatePreferences, notice, prepareBranch,
@@ -20,11 +20,12 @@ let refreshVersion = 0
 let selectionVersion = 0
 let refreshedSession = ''
 
-// A list refresh has no effort settings. Keep the selection's live details
-// when it is still present in the refreshed list for this endpoint.
+// A model confirmed by /api/show can be missing from /api/tags.
 function pickerRows(current: ViewState, models: OllamaModel[]): OllamaModel[] {
-  const selected = current.models.find(row => row.name === current.preferences.model)
-  return selected?.efforts.length ? models.map(row => row.name === selected.name ? selected : row) : models
+  const { modelWindow, preferences, endpoint } = current
+  if (modelWindow?.model !== preferences.model || modelWindow.endpoint !== endpoint) return models
+  const selected = current.models.find(row => row.name === preferences.model)
+  return selected ? [selected, ...models.filter(row => row.name !== selected.name)] : models
 }
 
 async function refresh($: EngineInterface, reason: 'session' | 'picker' | 'refresh' = 'session'): Promise<void> {
@@ -73,16 +74,14 @@ async function openSettings($: EngineInterface, picker = false) {
 }
 
 async function persist($: EngineInterface, patch: Partial<Preferences>, owner?: string): Promise<Preferences> {
-  const selection = patch.model ? ++selectionVersion : undefined
   const sessionId = owner ?? await $.session.id()
-  // A picker choice is explicit. A typed name while Off can be saved offline.
-  const check = patch.model && sessionId === await $.session.id() &&
-    (owner !== undefined || (await preferencesForRender($, sessionId)).enabled)
-  const connection = check ? await getConnection($) : undefined
+  if (owner !== undefined && sessionId !== await $.session.id()) return getPreferences($)
+  const selection = patch.model ? ++selectionVersion : undefined
+  const connection = patch.model ? await getConnection($) : undefined
   const prepared = connection && patch.model ? await lookupWindow($, connection, patch.model) : undefined
   // Another selection or a change of chat can overtake a slow metadata request.
-  if (selection && ((connection && sessionId !== await $.session.id()) || selection !== selectionVersion)) return getPreferences($)
-  if (prepared?.info instanceof UnsupportedModelError) throw prepared.info
+  if (selection && (sessionId !== await $.session.id() || selection !== selectionVersion)) return getPreferences($)
+  if (prepared?.info instanceof Error) throw prepared.info
   invalidatePreferences()
   const savedOwner = await preferenceOwner($, sessionId, true)
   try {

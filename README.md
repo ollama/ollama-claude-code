@@ -36,7 +36,7 @@ An in-app branch inherits the current chat’s settings. When you run `claude --
 
 Open `/ollama model` to browse and search local and cloud models. The mod loads the list on demand and keeps it in memory. If you restart offline, your selected model stays saved. Use **Advanced → Refresh** when you reconnect to reload the list.
 
-Some local models only report tool support when selected. If a model reports that it can’t run tools, the picker keeps your previous choice.
+Choosing a model in the picker or with `/ollama model MODEL` checks it with Ollama, even when routing is **Off**. If the model is missing, unreachable, or lacks tool support, your chat and new-chat defaults keep their previous settings.
 
 The mod keeps system prompts, tool definitions, and conversation history in memory only. Claude Code manages its own transcripts. If Claude Code resumes a chat with only a partial request after the mod reloads, the mod stops before sending it to either provider. Start a new chat to continue with Ollama.
 

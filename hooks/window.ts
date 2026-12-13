@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
 import type { ModelWindow, OllamaModel, Preferences } from '../types'
-import { getConnection, OllamaConnectionError, runningContext, showModel } from './ollama'
+import { getConnection, OllamaConnectionError, OllamaRequestError, runningContext, showModel } from './ollama'
 import type { Connection } from './ollama'
 import { cachedModels, invalidateStaleConnection } from './discovery'
 import { getPreferences, updateView } from './runtime'
@@ -183,6 +183,9 @@ export async function refreshConfiguredWindow($: EngineInterface, options: Windo
       if (current.owner !== owner || current.endpoint !== connection.base || version !== revision) return current
       const state = { ...current, modelWindow: window, notice: prepared ? '' : current.notice }
       if (failure) return { ...state, connected: false, connectionIssue: failure.message }
+      if (info instanceof OllamaRequestError && info.response.status === 404) {
+        return { ...state, models: current.models.filter(row => row.name !== window.model) }
+      }
       if (!live) return state
       const models = mergeModels([live], current.models)
       // A working model does not necessarily grant access to the model list.

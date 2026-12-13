@@ -43,17 +43,19 @@ function headers(connection: Connection): Record<string, string> {
   }
 }
 
-export class UnsupportedModelError extends Error {}
-
 export async function showModel($: EngineInterface, connection: Connection, name: string): Promise<OllamaModel> {
   const model = connection.base === 'https://ollama.com' ? shortName(name) : name
   const response = await $.http.fetch(`${connection.base}/api/show`, {
     method: 'POST', headers: headers(connection), body: JSON.stringify({ model }),
   }).catch(() => { throw new OllamaConnectionError(connection.base) })
-  if (!response.ok) throw new OllamaRequestError('Ollama could not load this model.', response)
-  const shown = JSON.parse(response.text) as Show
-  if (!Array.isArray(shown.capabilities)) throw new Error('Ollama returned invalid model capabilities.')
-  if (!isChatModel(shown.capabilities)) throw new UnsupportedModelError('Choose an Ollama chat model that supports tools.')
+  if (!response.ok) throw new OllamaRequestError(response.status === 404
+    ? 'Ollama could not find this model. Check the name or choose another model.'
+    : `Ollama could not load this model (HTTP ${response.status}).`, response)
+  let shown: Show
+  try { shown = JSON.parse(response.text) }
+  catch { throw new Error('Ollama returned invalid model capabilities.') }
+  if (!Array.isArray(shown?.capabilities)) throw new Error('Ollama returned invalid model capabilities.')
+  if (!isChatModel(shown.capabilities)) throw new Error('Choose an Ollama chat model that supports tools.')
   const parsed = parseShow(shown)
   const cloud = connection.base === 'https://ollama.com' || isCloudModel(name, shown.remote_host)
   return { name, ...parsed, contextLength: cloud ? parsed.contextLength : parsed.parameterContext ?? 0, maximumContext: parsed.contextLength || undefined, isCloud: cloud, isDecision: false }
