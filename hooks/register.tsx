@@ -1,7 +1,7 @@
 import type { EngineInterface, Register } from 'claude-code'
 import { loadPreferences, savePreferences } from './settings'
 import type { OllamaModel, Preferences, ViewState } from '../types'
-import { getConnection, saveConnection } from './ollama'
+import { getConnection, saveConnection, UnsupportedModelError } from './ollama'
 import { loadModels, readCachedModels } from './discovery'
 import {
   copyChatPreferences, forgetAliasedPreferences, getPreferences, invalidatePreferences, notice,
@@ -28,10 +28,13 @@ function pickerRows(current: ViewState, models: OllamaModel[]): OllamaModel[] {
 }
 
 async function refresh($: EngineInterface, reason: 'session' | 'picker' | 'refresh' = 'session'): Promise<void> {
+  const owner = await $.session.id()
+  // The native session.start can dispatch classic.SessionStart inside next().
+  // Both events must work independently, but only one should load the model.
+  if (reason === 'session' && owner === refreshedSession) return
   const requested = reason === 'refresh'
   const version = ++refreshVersion
   const revision = preferenceRevision
-  const owner = await $.session.id()
   refreshedSession = owner
   try {
     const preferences = await getPreferences($)
@@ -61,6 +64,18 @@ async function refresh($: EngineInterface, reason: 'session' | 'picker' | 'refre
   }
 }
 
+async function openSettings($: EngineInterface, picker = false) {
+  await updateView($, current => ({ ...current, settingsOpen: true, openMenu: picker ? { key: 'model' } : null }))
+  if (picker) void refresh($, 'picker').catch(() => undefined)
+  // Subagents has no idle model lookup. Load the selected model's effort
+  // options when the user opens settings, without fetching the whole list.
+  const { owner, preferences, modelWindow, endpoint } = await readView($)
+  if (preferences.enabled && preferences.mode === 'subagent' &&
+      (modelWindow?.model !== preferences.model || modelWindow.endpoint !== endpoint)) {
+    void refreshConfiguredWindow($, { owner, preferences, inspect: true }).catch(() => undefined)
+  }
+}
+
 async function persist($: EngineInterface, patch: Partial<Preferences>, owner?: string): Promise<Preferences> {
   const selection = patch.model ? ++selectionVersion : undefined
   const sessionId = owner ?? await $.session.id()
@@ -71,7 +86,7 @@ async function persist($: EngineInterface, patch: Partial<Preferences>, owner?: 
   const prepared = connection && patch.model ? await lookupWindow($, connection, patch.model) : undefined
   // Another selection or a change of chat can overtake a slow metadata request.
   if (selection && ((connection && sessionId !== await $.session.id()) || selection !== selectionVersion)) return getPreferences($)
-  if (prepared?.unsupported) throw prepared.unsupported
+  if (prepared?.info instanceof UnsupportedModelError) throw prepared.info
   invalidatePreferences()
   const savedOwner = await preferenceOwner($, sessionId)
   try {
@@ -80,7 +95,8 @@ async function persist($: EngineInterface, patch: Partial<Preferences>, owner?: 
       const routingChanged = 'enabled' in patch || 'model' in patch || 'mode' in patch
       await updateView($, current => ({ ...current, preferences, notice: '', routingWarning: routingChanged ? undefined : current.routingWarning }))
       if (routingChanged) {
-        void refreshConfiguredWindow($, { owner: sessionId, preferences, connection, prepared }).catch(() => undefined)
+        const inspect = preferences.enabled && preferences.mode === 'subagent' && !prepared && (await readView($)).settingsOpen
+        void refreshConfiguredWindow($, { owner: sessionId, preferences, connection, prepared, inspect }).catch(() => undefined)
       }
     }
     return preferences
@@ -154,9 +170,7 @@ export const register: Register = on => {
   on('classic.SessionStart', async ($, e, next) => {
     if (await isLaunched($)) return next(e)
     const result = await next(e)
-    if (await $.session.id() !== refreshedSession) {
-      await refresh($).catch(() => undefined)
-    }
+    await refresh($).catch(() => undefined)
     return result
   })
 
@@ -164,6 +178,10 @@ export const register: Register = on => {
     if (await isLaunched($)) return next(e)
     invalidatePreferences()
     selectionVersion++
+    if (refreshedSession === e.sessionId) {
+      refreshedSession = ''
+      refreshVersion++
+    }
     if (e.reason === 'clear') rememberClear(e.sessionId)
     forgetChat(e.sessionId)
     await resetWindows($).catch(() => undefined)
@@ -193,9 +211,7 @@ export const register: Register = on => {
     try {
       const [command, ...rest] = e.args.trim().split(/\s+/)
       if (!command || (command === 'model' && !rest.length)) {
-        const openMenu = command === 'model' ? { key: 'model' as const } : null
-        await updateView($, current => ({ ...current, settingsOpen: true, openMenu }))
-        if (openMenu) void refresh($, 'picker').catch(() => undefined)
+        await openSettings($, command === 'model')
         return {}
       }
       let preferences: Preferences
@@ -277,7 +293,9 @@ export const register: Register = on => {
       setModel: value => change($, 'model', value, owner),
       setEffort: value => change($, state.preferences.mode === 'full' ? 'fullEffort' : 'subagentEffort', value, owner),
       toggleSettings: async () => {
-        if (await $.session.id() === owner) await updateView($, current => ({ ...current, settingsOpen: !current.settingsOpen, openMenu: null }))
+        if (await $.session.id() !== owner) return
+        if (!state.settingsOpen) return openSettings($)
+        await updateView($, current => ({ ...current, settingsOpen: false, openMenu: null }))
       },
       setOpenMenu: async openMenu => {
         if (await $.session.id() !== owner) return

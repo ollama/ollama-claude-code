@@ -28,7 +28,9 @@ In **Full**, the Ollama bar shows the conversation model and its effort when ava
 | **Subagents** | Claude | Selected Ollama model |
 | **Off** | Claude | Claude |
 
-New chats inherit your last saved model, mode, and effort. Resuming an existing chat restores its own setup. With **Off** selected, startup makes no Ollama requests. Otherwise, startup checks just the selected model. Open `/ollama model` to browse and search local and cloud models. Some local models only report tool support when selected. If a model reports that it can’t run tools, the picker keeps your previous choice. Use **Advanced → Refresh** to reload the list.
+New chats inherit your last saved model, mode, and effort. Resuming an existing chat restores its own setup. **Full** checks the selected model at startup. **Subagents** waits until you start a subagent or open Ollama settings. **Off** makes no Ollama requests at startup.
+
+Open `/ollama model` to browse and search local and cloud models. Some local models only report tool support when selected. If a model reports that it can’t run tools, the picker keeps your previous choice. Use **Advanced → Refresh** to reload the list.
 
 The mod keeps system prompts, tool definitions, and conversation history in memory only. Claude Code manages its own transcripts. If Claude Code resumes a chat with only a partial request after the mod reloads, the mod stops before sending it to either provider. Start a new chat to continue with Ollama.
 

@@ -212,6 +212,6 @@ test('reload recovers only an environment value the prior activation still owns'
 
 test('model context metadata follows the declared architecture rather than vision metadata', () => {
   const model_info = { 'general.architecture': 'text', 'vision.context_length': 512, 'text.context_length': 65536 }
-  expect(parseShow(JSON.stringify({ model_info })).contextLength).toBe(65536)
-  expect(parseShow(JSON.stringify({ model_info: { 'vision.context_length': 512, 'text.context_length': 65536 } })).contextLength).toBe(0)
+  expect(parseShow({ model_info }).contextLength).toBe(65536)
+  expect(parseShow({ model_info: { 'vision.context_length': 512, 'text.context_length': 65536 } }).contextLength).toBe(0)
 })

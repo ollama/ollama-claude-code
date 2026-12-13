@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
 import type { ModelWindow, OllamaModel, Preferences } from '../types'
-import { getConnection, OllamaConnectionError, runningContext, showModel, UnsupportedModelError } from './ollama'
+import { getConnection, OllamaConnectionError, runningContext, showModel } from './ollama'
 import type { Connection } from './ollama'
 import { invalidateStaleConnection, readCachedModels } from './discovery'
 import { getPreferences, updateView } from './runtime'
@@ -29,23 +29,17 @@ function overrideKey(connection: Connection, model: string): string {
   return `context-override-v1:${encodeURIComponent(JSON.stringify([connection.base, model]))}`
 }
 
-type WindowLookup = { window: ModelWindow; live?: OllamaModel; failure?: OllamaConnectionError; unsupported?: UnsupportedModelError }
+type WindowLookup = { window: ModelWindow; info?: OllamaModel | Error }
 
 export async function lookupWindow($: EngineInterface, connection: Connection, model: string, requested?: number | null): Promise<WindowLookup> {
   if (!model) return { window: { model, endpoint: connection.base, source: 'unknown' } }
-  let failure: OllamaConnectionError | undefined
-  let unsupported: UnsupportedModelError | undefined
-  const [live, allocation, saved] = await Promise.all([
-    showModel($, connection, model).catch(error => {
-      if (error instanceof UnsupportedModelError) unsupported = error
-      if (error instanceof OllamaConnectionError) failure = error
-      return undefined
-    }),
+  const [info, allocation, saved] = await Promise.all([
+    showModel($, connection, model).catch(error => error instanceof Error ? error : new Error('Model lookup failed.')),
     connection.base === 'https://ollama.com' || isCloudModel(model) ? undefined : runningContext($, connection, model).catch(() => undefined),
     requested === undefined ? $.store.get(overrideKey(connection, model)).catch(() => undefined) : requested,
   ])
   // Cached metadata is useful for display but cannot authorize a request.
-  const metadata = live ?? (await readCachedModels($, connection)).find(item => item.name === model)
+  const metadata = info instanceof Error ? (await readCachedModels($, connection)).find(item => item.name === model) : info
   const maximum = positive(metadata?.maximumContext) ? metadata.maximumContext : metadata?.isCloud && positive(metadata.contextLength) ? metadata.contextLength : undefined
   const declared = metadata?.isCloud ? maximum : metadata?.parameterContext
   const detected = !metadata?.isCloud && positive(allocation) ? allocation : declared
@@ -60,7 +54,7 @@ export async function lookupWindow($: EngineInterface, connection: Connection, m
     ? { ...result, override, effective: capacity ? Math.min(override, capacity) : override, source: 'manual' }
     : capacity ? { ...result, effective: capacity, source: metadata?.isCloud ? 'cloud' : positive(allocation) ? 'running' : 'parameters' }
     : result
-  return { window, live, failure, unsupported }
+  return { window, info }
 }
 
 export async function readModelWindow($: EngineInterface, connection: Connection, model: string): Promise<ModelWindow> {
@@ -138,17 +132,17 @@ function sync($: EngineInterface): Promise<void> {
   return operation
 }
 
-export async function captureWindow($: EngineInterface, run: object, connection: Connection, model: string): Promise<OllamaModel | undefined> {
+export async function captureWindow($: EngineInterface, run: object, connection: Connection, model: string): Promise<OllamaModel | Error | undefined> {
   const captured = generation
   const version = revision
-  const { window, live } = await lookupWindow($, connection, model)
+  const { window, info } = await lookupWindow($, connection, model)
   if (captured !== generation || released.has(run)) return
   // A new allocation supersedes the startup value for this selection. Runs
   // already in progress keep their own captured limits until they finish.
   if (version === revision && configured?.endpoint === connection.base && configured.model === model) configured = window
   if (window.effective) active.set(run, window.effective)
   await sync($)
-  return live
+  return info
 }
 export async function releaseWindow($: EngineInterface, run: object): Promise<void> {
   released.add(run)
@@ -175,11 +169,13 @@ export async function refreshConfiguredWindow($: EngineInterface, options: Windo
     await sync($)
   }
   const { prepared } = options
-  if (!preferences.enabled && !options.inspect && !prepared) return
+  if (!full && !options.inspect && !prepared) return
   const connection = options.connection ?? await getConnection($)
   if (prepared && (prepared.window.endpoint !== connection.base || prepared.window.model !== preferences.model)) return
-  const { window, live, failure } = prepared ?? await lookupWindow($, connection, preferences.model)
+  const { window, info } = prepared ?? await lookupWindow($, connection, preferences.model)
   if (version !== revision || owner !== await $.session.id()) return window
+  const live = info instanceof Error ? undefined : info
+  const failure = info instanceof OllamaConnectionError ? info : undefined
   if (failure || live) invalidateStaleConnection(connection.base, Boolean(live))
   if (full) configured = window
   try {

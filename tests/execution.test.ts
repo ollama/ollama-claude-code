@@ -1165,11 +1165,8 @@ test('window capture and every routed step share one live capability lookup per 
   expect(shows).toHaveLength(2)
 })
 
-test('a cached window cannot substitute for live request capabilities', async () => {
+test('a failed capability lookup stops the turn without a second lookup or an inference request', async () => {
   const f = fixture()
-  f.stored.set(`model-discovery-v1:${encodeURIComponent('http://127.0.0.1:11434')}`, [
-    { name: f.preferences.model, isCloud: false, contextLength: 8192, isDecision: false, efforts: [] },
-  ])
   let calls = 0
   f.engine.http.fetch = async url => {
     if (url.endsWith('/api/show')) calls++
@@ -1178,7 +1175,7 @@ test('a cached window cannot substitute for live request capabilities', async ()
   await f.step(f.id, 'claude-native', async model => {
     expect((await f.send(model)).deny).toContain("Can't reach Ollama")
   })
-  expect(calls).toBe(2)
+  expect(calls).toBe(1)
   expect(f.sent).toHaveLength(0)
 })
 

@@ -206,7 +206,33 @@ test('startup reads saved choices and checks only the selected local model and a
   expect(f.state().models.map(model => model.name)).toEqual(['first', 'second'])
 })
 
-test('a cloud selection needs only one model lookup at startup and none for effort changes', async ($, on) => {
+test('Subagents waits for settings or a worker before looking up the model', async ($, on) => {
+  const endpoint = 'http://idle-subagents:11434'
+  const model = 'worker:cloud'
+  const f = setup(on, { ...initial, endpoint, models: [], preferences: { ...initial.preferences, mode: 'subagent', model } })
+  const requests: string[] = []
+  f.http((_, e) => {
+    requests.push(e.url)
+    return { value: { status: 200, ok: true, headers: {}, text: '{"capabilities":["tools"],"thinking":{"values":[true,false]}}' } }
+  })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('session.model', () => ({ value: 'claude-sonnet' }))
+  await $.session.start({ cwd: '/project', surface: 'terminal', isInteractive: true })
+  await $.prompt.submit({ text: 'hello', wait: false, origin: { kind: 'composer' } })
+  const ui = await $.ui.mount({ plugin: 'ollama', surface: 'desktop', component: 'AbovePrompt', requestId: 'idle', props })
+  expect(requests).toEqual([])
+  await ui.press({ key: 'settings' })
+  await f.clock.settle()
+  expect((await ui.find({ key: 'effort' }))?.props.value).toBe('on')
+  await ui.press({ key: 'settings' })
+  await ui.press({ key: 'settings' })
+  await f.clock.settle()
+  expect(requests).toEqual([`${endpoint}/api/show`])
+  await ui.unmount()
+})
+
+test('nested session starts check a cloud model once and effort changes need no lookup', async ($, on) => {
   const endpoint = 'http://cloud-startup:11434'
   const model = 'example:cloud'
   const f = setup(on, { ...initial, endpoint, models: [], preferences: { ...initial.preferences, model } })
@@ -217,7 +243,11 @@ test('a cloud selection needs only one model lookup at startup and none for effo
     return { value: { status: 200, ok: true, headers: {}, text } }
   })
   on('classic.SessionStart', () => ({}))
-  await $.classic.SessionStart({ source: 'startup', session_id: 'ui-test' })
+  on('session.start', async (_, e) => {
+    await $.classic.SessionStart({ source: 'startup', session_id: 'ui-test' })
+    return { cwd: e.cwd }
+  })
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
   const ui = await $.ui.mount({ plugin: 'ollama', surface: 'desktop', component: 'AbovePrompt', requestId: 'cloud', props })
   await ui.press({ key: 'settings' })
   expect(f.state().models.map(value => value.name)).toEqual([model])

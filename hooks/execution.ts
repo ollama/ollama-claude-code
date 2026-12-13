@@ -37,8 +37,8 @@ type Run = {
   workflow?: boolean
   forked?: boolean
   turnId?: string
-  // Only a successful live lookup for this run can populate this field.
-  capabilities?: OllamaModel
+  // Keep the result of this run's live lookup, including a failed lookup.
+  modelInfo?: OllamaModel | Error
 }
 const turns = new Map<string, Run>()
 const agents = new Map<string, Run>()
@@ -182,7 +182,7 @@ async function snapshot($: EngineInterface, stepModel: string, worker: boolean):
     try {
       run.connection = { ...await getConnection($) }
       if (sessionId !== await $.session.id()) throw new Error('Chat changed while capturing the connection.')
-      run.capabilities = await captureWindow($, run, run.connection, model).catch(() => undefined)
+      run.modelInfo = await captureWindow($, run, run.connection, model).catch(() => undefined)
     }
     catch { await fail($, run, 'connection', INVALID_CONNECTION) }
   }
@@ -573,14 +573,16 @@ async function sendToOllama($: Parameters<Hook<'http.fetch'>>[0], run: Run, conn
   let request: Awaited<ReturnType<typeof prepareRequest>>
   // Each step of a tool loop is a new request: ask Ollama for the model's
   // capabilities once per run, not again before every step.
-  try { request = await prepareRequest($, whole, run.model, run.effort, connection, run.capabilities) }
-  catch (error) {
+  try {
+    if (run.modelInfo instanceof Error) throw run.modelInfo
+    request = await prepareRequest($, whole, run.model, run.effort, connection, run.modelInfo)
+  } catch (error) {
     if (next.signal.aborted) return { deny: 'Request cancelled.' }
     if (error instanceof OllamaConnectionError) return fail($, run, 'connection', error.message)
     return fail($, run, 'preparation', 'The model capabilities or request could not be prepared. Check the selected model.',
       error instanceof OllamaRequestError ? error.response : undefined)
   }
-  run.capabilities = request.capabilities
+  run.modelInfo = request.capabilities
   if (next.signal.aborted || run.retired) return { deny: 'Request cancelled.' }
   let response: Awaited<ReturnType<typeof next>>
   try {

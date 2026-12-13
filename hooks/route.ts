@@ -31,7 +31,13 @@ export function connectionAddress(value: string): string {
   return url.origin
 }
 
-type Show = { parameters?: string; model_info?: Record<string, unknown>; thinking?: { values?: unknown[]; default?: unknown } }
+export type Show = {
+  capabilities?: string[]
+  remote_host?: string
+  parameters?: string
+  model_info?: Record<string, unknown>
+  thinking?: { values?: unknown[]; default?: unknown }
+}
 
 function parseThinking(value: unknown): Thinking | undefined {
   if (value === false) return 'off'
@@ -42,8 +48,7 @@ function parseThinking(value: unknown): Thinking | undefined {
 // /api/show names the context length after the model's architecture, as in
 // `kimi-k3.context_length`. Its thinking.values hold the model's effort names,
 // and false and true where the model can turn thinking off and on.
-export function parseShow(text: string): Pick<OllamaModel, 'contextLength' | 'parameterContext' | 'efforts' | 'defaultEffort'> {
-  const show = JSON.parse(text) as Show
+export function parseShow(show: Show): Pick<OllamaModel, 'contextLength' | 'parameterContext' | 'efforts' | 'defaultEffort'> {
   const info = show.model_info ?? {}
   const architecture = info['general.architecture']
   const lengths = Object.entries(info).filter(([key]) => key.endsWith('.context_length'))

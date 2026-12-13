@@ -1,6 +1,6 @@
 import type { EngineInterface, HttpInit, HttpResponse } from 'claude-code'
 import type { OllamaModel, Thinking } from '../types'
-import { connectionAddress, parseShow, shortName, toOllamaBody } from './route'
+import { connectionAddress, parseShow, shortName, toOllamaBody, type Show } from './route'
 import { CLOUD_CATALOG, cloudModels, isChatModel, isCloudModel, mergeModels, tagModels } from './catalog'
 
 export type Connection = Readonly<{ base: string; key: string }>
@@ -51,10 +51,10 @@ export async function showModel($: EngineInterface, connection: Connection, name
     method: 'POST', headers: headers(connection), body: JSON.stringify({ model }),
   }).catch(() => { throw new OllamaConnectionError(connection.base) })
   if (!response.ok) throw new OllamaRequestError('Ollama could not load this model.', response)
-  const shown = JSON.parse(response.text) as { capabilities?: string[]; remote_host?: string }
+  const shown = JSON.parse(response.text) as Show
   if (!Array.isArray(shown.capabilities)) throw new Error('Ollama returned invalid model capabilities.')
   if (!isChatModel(shown.capabilities)) throw new UnsupportedModelError('Choose an Ollama chat model that supports tools.')
-  const parsed = parseShow(response.text)
+  const parsed = parseShow(shown)
   const cloud = connection.base === 'https://ollama.com' || isCloudModel(name, shown.remote_host)
   return { name, ...parsed, contextLength: cloud ? parsed.contextLength : parsed.parameterContext ?? 0, maximumContext: parsed.contextLength || undefined, isCloud: cloud, isDecision: false }
 }
