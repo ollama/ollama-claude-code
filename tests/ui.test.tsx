@@ -416,6 +416,44 @@ test('Advanced saves only a valid Ollama address on Enter', async ($, on) => {
   await ui.unmount()
 })
 
+test('a standalone fork starts Off even with Full defaults and stays writable', async ($, on) => {
+  const f = setup(on)
+  f.session('orphan-fork')
+  f.values.set('preference-defaults-v1', { version: 2, value: initial.preferences })
+  const requests: string[] = []
+  f.http((_, e) => {
+    requests.push(e.url)
+    return { value: { status: 200, ok: true, headers: {}, text: '{"capabilities":["tools"]}' } }
+  })
+  on('classic.SessionStart', () => ({}))
+  await $.classic.SessionStart({ source: 'fork', session_id: 'orphan-fork' })
+  expect(f.state().preferences.enabled).toBe(false)
+  expect(requests).toEqual([])
+  expect(f.writes).toEqual([])
+  await $.command.run({ command: 'ollama', args: 'full', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
+  expect(f.state().preferences).toMatchObject({ enabled: true, mode: 'full' })
+})
+
+test('a child starting inside /branch inherits the parent before any model lookup', async ($, on) => {
+  const parent = { ...initial.preferences, enabled: false, model: 'parent' }
+  const f = setup(on, { ...initial, preferences: parent })
+  f.values.set('preference-defaults-v1', { version: 2, value: initial.preferences })
+  const requests: string[] = []
+  f.http((_, e) => { requests.push(e.url); return { deny: 'Unexpected lookup' } })
+  on('classic.SessionStart', () => ({}))
+  on('command.run', { command: 'branch' }, async () => {
+    f.session('child')
+    f.resetState()
+    await $.classic.SessionStart({ source: 'fork', session_id: 'child' })
+    expect(f.state().preferences).toEqual(parent)
+    return { text: '' }
+  })
+  await $.command.run({ command: 'branch', args: '' } as Parameters<typeof $.command.run>[0])
+  expect(f.state().preferences).toEqual(parent)
+  expect(requests).toEqual([])
+  expect(f.writes).toEqual([])
+})
+
 test('native new alias keeps the current chat’s model even when another chat saved a different one', async ($, on) => {
   const fixture = setup(on)
   fixture.values.set('connection-v1', 'http://saved-ollama:11434')

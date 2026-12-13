@@ -4,8 +4,8 @@ import type { OllamaModel, Preferences, ViewState } from '../types'
 import { getConnection, saveConnection, UnsupportedModelError } from './ollama'
 import { loadModels } from './discovery'
 import {
-  copyChatPreferences, getPreferences, invalidatePreferences, notice,
-  preferenceOwner, preferenceRevision, preferencesForRender, readView, rememberClear, updateView,
+  getPreferences, invalidatePreferences, notice, prepareBranch,
+  preferenceOwner, preferenceRevision, preferencesForRender, readView, startFork, updateView,
 } from './runtime'
 import { modeLabels, renderUI } from './ui'
 import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, forgetChat, recordResponse } from './execution'
@@ -165,6 +165,10 @@ export const register: Register = on => {
   // replacement session that has no native session.start or command callback.
   on('classic.SessionStart', async ($, e, next) => {
     if (await isLaunched($)) return next(e)
+    if (e.source === 'fork') {
+      await startFork($, e.session_id)
+      refreshedSession = ''
+    }
     const result = await next(e)
     await refresh($).catch(() => undefined)
     return result
@@ -178,7 +182,7 @@ export const register: Register = on => {
       refreshedSession = ''
       refreshVersion++
     }
-    if (e.reason === 'clear') rememberClear(e.sessionId)
+    if (e.reason === 'clear') await prepareBranch($, e.sessionId, true).catch(() => undefined)
     else forgetInheritedPreferences()
     forgetChat(e.sessionId)
     await resetWindows($).catch(() => undefined)
@@ -190,17 +194,19 @@ export const register: Register = on => {
     if (!['clear', 'new', 'reset', 'branch', 'resume'].includes(e.command)) return next(e)
     invalidatePreferences()
     refreshVersion++
-    const before = await $.session.id()
-    const result = await next(e)
+    const finish = e.command === 'resume' ? undefined : await prepareBranch($, await $.session.id())
     try {
-      const after = await $.session.id()
-      if (after !== before && e.command !== 'resume') await copyChatPreferences($, before, after)
-      const preferences = await getPreferences($)
-      await updateView($, current => ({ ...current, preferences, notice: '' }))
-      if (after !== refreshedSession) await refresh($)
-    } catch (error) { await notice($, message(error)).catch(() => undefined) }
-    invalidatePreferences()
-    return result
+      const result = await next(e)
+      try {
+        const preferences = await getPreferences($)
+        await updateView($, current => ({ ...current, preferences, notice: '' }))
+        if (await $.session.id() !== refreshedSession) await refresh($)
+      } catch (error) { await notice($, message(error)).catch(() => undefined) }
+      return result
+    } finally {
+      finish?.()
+      invalidatePreferences()
+    }
   })
 
   on('command.run', { command: 'ollama' }, async ($, e, next) => {

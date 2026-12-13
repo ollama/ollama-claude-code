@@ -1,6 +1,6 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
-import { loadPreferences, DEFAULT_PREFERENCES } from './settings'
+import { DEFAULT_PREFERENCES, inheritPreferences, loadPreferences, loadSavedPreferences, type SavedPreferences } from './settings'
 import type { Preferences, ViewState } from '../types'
 export type { ViewState } from '../types'
 
@@ -9,12 +9,6 @@ export const view = atom({ plugin: 'ollama', key: 'view' } as const, {
   preferences: DEFAULT_PREFERENCES,
   models: [], connected: false, endpoint: '', settingsOpen: false, openMenu: null, notice: '',
 } as ViewState, { shape: 'view-v2' })
-
-let clearedSession: string | undefined
-
-export function rememberClear(sessionId: string): void {
-  clearedSession = sessionId
-}
 
 function desktopOwner(value: unknown): value is string {
   return typeof value === 'string' && /^desktop:local_[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(value)
@@ -37,20 +31,31 @@ export async function preferenceOwner($: EngineInterface, sessionId: string, sav
   return owner
 }
 
-export async function copyChatPreferences($: EngineInterface, sourceId: string, targetId: string): Promise<Preferences> {
-  const source = await preferenceOwner($, sourceId)
-  const target = await preferenceOwner($, targetId)
-  return loadPreferences($, target, source)
+// Capture the parent while Desktop still exposes its host ID. A child can
+// render or start a turn inside the command, before next() returns.
+let parent: { id: string; value: SavedPreferences; once: boolean } | undefined
+
+export async function prepareBranch($: EngineInterface, sessionId: string, once = false): Promise<() => void> {
+  // /clear also fires session.end. A command already captured its source.
+  if (once && parent?.id === sessionId) return () => {}
+  const owner = await preferenceOwner($, sessionId)
+  const value = await loadSavedPreferences($, owner, sessionId)
+  const source = { id: sessionId, value, once }
+  parent = source
+  return () => { if (parent === source) parent = undefined }
+}
+
+export async function startFork($: EngineInterface, sessionId: string): Promise<void> {
+  if (!parent) inheritPreferences(await preferenceOwner($, sessionId))
+  invalidatePreferences()
 }
 
 async function readPreferences($: EngineInterface, sessionId: string): Promise<Preferences> {
-  if (clearedSession && clearedSession !== sessionId) {
-    const source = clearedSession
-    const preferences = await copyChatPreferences($, source, sessionId)
-    if (clearedSession === source) clearedSession = undefined
-    return preferences
-  }
   const owner = await preferenceOwner($, sessionId)
+  if (parent && parent.id !== sessionId) {
+    inheritPreferences(owner, parent.value)
+    if (parent.once) parent = undefined
+  }
   return loadPreferences($, owner, sessionId)
 }
 

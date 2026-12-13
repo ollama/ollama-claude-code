@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import type { EngineInterface } from 'claude-code'
-import { copyChatPreferences, getPreferences, preferenceOwner } from '../hooks/runtime'
+import { getPreferences, preferenceOwner, prepareBranch } from '../hooks/runtime'
 import { DEFAULT_PREFERENCES, forgetInheritedPreferences, loadPreferences, savePreference, savePreferences } from '../hooks/settings'
 
 const HOST_A = 'local_11111111-1111-4111-8111-111111111111'
@@ -102,8 +102,22 @@ test('branching a Desktop chat carries its pinned model into the new host sessio
   await savePreferences($, owner, chosen)
   await savePreference($, 'unrelated', 'model', 'different-default')
   const before = fixture.writes.length
+  const finish = await prepareBranch($, 'cli-before-clear')
   fixture.move('branch-cli', HOST_B)
-  expect(await copyChatPreferences($, 'cli-before-clear', 'branch-cli')).toEqual(chosen)
+  expect(await getPreferences($)).toEqual(chosen)
+  finish()
   expect(await getPreferences($)).toEqual(chosen)
   expect(fixture.writes).toHaveLength(before)
+})
+
+test('a Desktop branch captures the unedited parent before the host ID changes', async () => {
+  const f = desktop()
+  const original = await getPreferences(f.engine)
+  await savePreference(f.engine, 'unrelated', 'model', 'other-choice')
+  const before = f.writes.length
+  const finish = await prepareBranch(f.engine, 'cli-before-clear')
+  f.move('child', HOST_B)
+  expect(await getPreferences(f.engine)).toEqual(original)
+  finish()
+  expect(f.writes).toHaveLength(before)
 })

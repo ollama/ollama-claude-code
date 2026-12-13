@@ -5,7 +5,7 @@ export type { Mode, Preferences } from '../types'
 const modeDefaults: Record<Mode, string> = { subagent: 'inkling-2-small:cloud', full: 'kimi-k3.1-pro:cloud' }
 
 // A null model follows the mode. A string is the user's choice, even when it matches a preset.
-type SavedPreferences = Omit<Preferences, 'model'> & { model: string | null }
+export type SavedPreferences = Omit<Preferences, 'model'> & { model: string | null }
 const initial: SavedPreferences = { enabled: true, mode: 'subagent', model: null }
 
 function effectivePreferences(saved: SavedPreferences): Preferences {
@@ -122,7 +122,13 @@ export function forgetInheritedPreferences(): void {
   inherited = undefined
 }
 
-export async function loadPreferences($: EngineInterface, sessionId: string, sourceId?: string): Promise<Preferences> {
+// A standalone fork supplies no parent ID. Keep Ollama off in that case.
+// A choice already saved for the destination takes precedence on read.
+export function inheritPreferences(id: string, value: SavedPreferences = { ...initial, enabled: false }): void {
+  inherited = { id, value }
+}
+
+export async function loadSavedPreferences($: EngineInterface, sessionId: string, sourceId?: string): Promise<SavedPreferences> {
   const chatKey = key(sessionId)
   // An in-flight read from a previous chat must not replace the new chat's choices.
   const parent = sourceId && inherited?.id === sourceId ? inherited.value : undefined
@@ -131,15 +137,19 @@ export async function loadPreferences($: EngineInterface, sessionId: string, sou
   const release = await lock(`chat:${chatKey}`)
   try {
     const saved = await readStored($, sessionId)
-    if (saved) return effectivePreferences(saved)
+    if (saved) return saved
     if (!chat.value) {
       const source = sourceId && sourceId !== sessionId ? await readStored($, sourceId) : undefined
       chat.value = source ?? parent ?? await readDefaults($)
     }
-    return effectivePreferences(chat.value)
+    return chat.value
   } finally {
     release()
   }
+}
+
+export async function loadPreferences($: EngineInterface, sessionId: string, sourceId?: string): Promise<Preferences> {
+  return effectivePreferences(await loadSavedPreferences($, sessionId, sourceId))
 }
 
 export async function savePreference<K extends keyof Preferences>($: EngineInterface, sessionId: string, field: K, value: Preferences[K]): Promise<Preferences> {
