@@ -10,7 +10,6 @@ import {
 import { modeLabels, renderUI } from './ui'
 import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, forgetChat, recordResponse } from './execution'
 import { lookupWindow, refreshConfiguredWindow, resetWindows, saveModelWindow } from './window'
-import { composeRoutingContext, forgetRoutingContext, submitRoutingContext, refreshQueuedRoutingContext } from './context'
 import { connectionAddress } from './route'
 
 function message(error: unknown): string {
@@ -167,7 +166,6 @@ export const register: Register = on => {
     selectionVersion++
     if (e.reason === 'clear') rememberClear(e.sessionId)
     forgetChat(e.sessionId)
-    forgetRoutingContext(e.sessionId)
     await resetWindows($).catch(() => undefined)
     return next(e)
   })
@@ -215,16 +213,24 @@ export const register: Register = on => {
   })
 
   on('prompt.compose', async ($, e, next) => {
-    if (await isLaunched($)) return next(e)
-    return composeRoutingContext($, e, next)
+    const composed = await next(e)
+    if (!e.tools.includes('Agent') || await isLaunched($)) return composed
+    const owner = await $.session.id()
+    const preferences = await preferencesForRender($, owner).catch(() => undefined)
+    if (!preferences?.enabled || composed.sections.some(section => section.id === 'ollama:routing')) return composed
+    return { ...composed, sections: [...composed.sections, {
+      id: 'ollama:routing', scope: 'session' as const,
+      text: 'Use the native Agent tool for subagents. Omit its model argument to inherit Ollama routing.',
+    }] }
   })
   on('prompt.submit', async ($, e, next) => {
     if (await isLaunched($)) return next(e)
     const owner = await $.session.id()
-    if (owner !== refreshedSession) await refresh($).catch(() => undefined)
     const userMessage = !e.isMeta && !e.command && (['composer', 'bridge', 'sdk'].includes(e.origin.kind) || e.origin.kind === 'plugin' && e.origin.asUser)
+    if (owner !== refreshedSession) await refresh($).catch(() => undefined)
+    else if (userMessage) await getPreferences($).catch(() => undefined)
     const view = userMessage ? await readView($).catch(() => undefined) : undefined
-    const result = await submitRoutingContext($, e, next)
+    const result = await next(e)
     if (result.drop === undefined && userMessage) {
       if (view?.owner === owner && view.openMenu?.key === 'compact-mode') {
         await updateView($, current => current.owner === owner && current.openMenu?.key === 'compact-mode'
@@ -232,10 +238,6 @@ export const register: Register = on => {
       }
     }
     return result
-  })
-  on('session.append', { door: 'hook-context' }, async ($, e, next) => {
-    if (await isLaunched($)) return next(e)
-    return refreshQueuedRoutingContext($, e, next)
   })
   on('session.append', { door: 'response' }, recordResponse)
 

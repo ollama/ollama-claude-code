@@ -42,6 +42,9 @@ for (const [name, host, provider] of [
 test('a different host-managed provider can still use the mod', async ($, on) => {
   on('env.get', (_, e) => ({ value: e.name === 'CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST' ? '1'
     : e.name === 'ANTHROPIC_BASE_URL' ? 'https://provider.example' : undefined }))
+  on('session.id', () => ({ value: 'provider-chat' }))
+  on('store.get', (_, e) => ({ value: e.key === 'preferences:provider-chat'
+    ? { version: 1, value: { enabled: true, mode: 'full', model: 'configured' } } : undefined }))
   on('prompt.compose', () => ({ sections: [] }))
   const { sections } = await $.prompt.compose(prompt)
   expect(sections.some(section => section.text.includes('native Agent tool'))).toBe(true)

@@ -291,6 +291,31 @@ test('the bar warns only after a routed answer without an Ollama request', async
   await ui.unmount()
 })
 
+test('only enabled chats with Agent get a system hint and submitted messages stay unchanged', async ($, on) => {
+  const f = setup(on)
+  const base = { id: 'base', text: 'Host instructions', scope: 'shared' as const }
+  const prompt = { model: 'claude-native', promptModel: 'claude-native', surfaces: [], outputStyle: null, traits: [] }
+  on('prompt.compose', () => ({ sections: [base] }))
+  const received: (readonly string[] | undefined)[] = []
+  on('prompt.submit', (_, e) => { received.push(e.context); return { text: e.text } })
+  for (const mode of ['full', 'subagent', 'off'] as const) {
+    f.values.set('preferences:ui-test', { version: 1, value: {
+      enabled: mode !== 'off', mode: mode === 'off' ? 'full' : mode, model: 'private-model-name',
+    } })
+    await $.prompt.submit({ text: 'hello', wait: false, origin: { kind: 'composer' }, context: ['Other context'] })
+    expect(received.at(-1)).toEqual(['Other context'])
+    expect((await $.prompt.compose({ ...prompt, tools: ['Read'] })).sections).toEqual([base])
+    const { sections } = await $.prompt.compose({ ...prompt, tools: ['Agent'] })
+    expect(sections[0]).toEqual(base)
+    expect(sections).toHaveLength(mode === 'off' ? 1 : 2)
+    if (mode !== 'off') {
+      expect(sections[1]?.scope).toBe('session')
+      expect(sections[1]?.text).toContain('native Agent tool')
+      expect(sections[1]?.text).not.toContain('private-model-name')
+    }
+  }
+})
+
 test('the bar follows changes from another process on the next prompt', async ($, on) => {
   const f = setup(on, { ...initial, preferences: { ...initial.preferences, enabled: false } }, 'claude-desktop')
   f.http(() => ({ value: { status: 200, ok: true, headers: {}, text: '{"models":[],"capabilities":["tools"]}' } }))
