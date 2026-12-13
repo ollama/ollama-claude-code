@@ -8,7 +8,7 @@ const initial: ViewState = {
     { name: 'first', isCloud: false, contextLength: 8192, efforts: ['low', 'high', 'xhigh'], defaultEffort: 'low' },
     { name: 'second', isCloud: false, contextLength: 8192, efforts: ['off', 'on'], defaultEffort: 'off' },
   ],
-  connected: true, endpoint: 'http://localhost:11434', settingsOpen: false, notice: '',
+  endpoint: 'http://localhost:11434', settingsOpen: false, notice: '',
 }
 const props = { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 20, bodyColumns: 120, scroll: { offset: 0, bodyRows: 20 }, view: {} }
 
@@ -52,7 +52,7 @@ function setup(on: On, initialState = initial, entrypoint?: string) {
     session: (id: string) => { sessionId = id },
     connection: (read: () => Promise<unknown>) => { connectionRead = read },
     state: () => state,
-    resetState: () => { state = { ...state, models: [], connected: false, endpoint: '' } },
+    resetState: () => { state = { ...state, models: [], endpoint: '' } },
     failStore: (key: string) => { failedStoreKey = key },
   }
 }
@@ -172,7 +172,6 @@ test('selecting a local tag checks it once, rejects incompatible models and keep
   expect(f.state().notice).toBe('')
   expect((await ui.find({ key: 'effort' }))?.props.value).toBe('high')
   listed = false
-  await f.clock.advance(300000)
   await open()
   expect(f.state().models.map(row => row.name)).toEqual(['second'])
   await ui.press({ key: 'model' })
@@ -180,7 +179,6 @@ test('selecting a local tag checks it once, rejects incompatible models and keep
   expect(checked).toEqual(['first', 'incompatible', 'second'])
   removed = true
   await ui.press({ key: 'advanced' })
-  await ui.press({ key: 'refresh' })
   await f.clock.settle()
   expect(f.state().models).toEqual([])
   expect(f.state().preferences.model).toBe('second')
@@ -277,7 +275,6 @@ test('startup ignores old discovery data and checks only the selected local mode
   expect(requests.sort()).toEqual([`${endpoint}/api/ps`, `${endpoint}/api/show`])
   expect(f.reads.filter(key => key === 'preferences:reused-discovery-session')).toHaveLength(1)
   expect(f.reads.filter(key => key === 'connection-v1')).toHaveLength(1)
-  expect(f.state().connected).toBe(true)
   expect(f.state().models.map(model => model.name)).toEqual(['first'])
   expect(f.reads.some(key => key.startsWith('model-discovery-'))).toBe(false)
 })
@@ -334,7 +331,39 @@ test('nested session starts check a cloud model once and effort changes need no 
   await ui.unmount()
 })
 
-test('offline startup keeps just the selection and Advanced can refresh after recovery', async ($, on) => {
+test('the picker stays searchable while new models load and typing does not fetch again', async ($, on) => {
+  const endpoint = 'http://picker-reopen:11434'
+  const f = setup(on, { ...initial, endpoint, models: [], settingsOpen: true })
+  let release!: () => void
+  const waiting = new Promise<void>(resolve => { release = resolve })
+  let loads = 0
+  f.http(async (_, e) => {
+    const models = []
+    if (e.url === endpoint + '/api/tags') {
+      if (++loads === 2) await waiting
+      models.push({ name: loads === 1 ? 'model-old' : 'model-new' })
+    }
+    return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ models }) } }
+  })
+  const ui = await $.ui.mount({ plugin: 'ollama', surface: 'desktop', component: 'AbovePrompt', requestId: 'reopen', props })
+  await ui.press({ key: 'model' })
+  await f.clock.settle()
+  expect(await ui.find({ key: 'model-option-model-old' })).toBeDefined()
+  await ui.press({ key: 'model' })
+  await ui.press({ key: 'model' })
+  await ui.input({ key: 'model-search', kind: 'change', text: 'model' })
+  expect(await ui.find({ key: 'model-option-model-old' })).toBeDefined()
+  release()
+  await f.clock.settle()
+  expect(loads).toBe(2)
+  expect(f.state().openMenu?.query).toBe('model')
+  expect(await ui.find({ key: 'model-option-model-old' })).toBeUndefined()
+  expect(await ui.find({ key: 'model-option-model-new' })).toBeDefined()
+  expect(f.writes).toEqual([])
+  await ui.unmount()
+})
+
+test('offline startup keeps the selection and reopening the picker clears connection errors', async ($, on) => {
   const endpoint = 'http://warm-offline:11434'
   const f = setup(on, { ...initial, endpoint }, 'claude-desktop')
   f.http(() => ({ deny: 'Connection refused' }))
@@ -346,14 +375,20 @@ test('offline startup keeps just the selection and Advanced can refresh after re
   expect(f.state().models).toEqual([])
   expect(f.state().preferences.model).toBe('first')
   expect(f.state().connectionIssue).toContain('warm-offline')
-  expect(await ui.find({ type: 'Text', text: 'Connected' })).toBeUndefined()
+  const warning = () => ui.find({ type: 'Text', text: /Can't reach Ollama at warm-offline/ })
+  expect(await warning()).toBeDefined()
+  await ui.press({ key: 'model' })
+  await f.clock.settle()
+  expect(f.state().connectionIssue).toContain('warm-offline')
+  await ui.press({ key: 'model-option-first' })
+  expect(await warning()).toBeDefined()
   f.http(() => ({ value: { status: 200, ok: true, headers: {}, text: '{"models":[{"name":"second","capabilities":["tools"]}],"capabilities":["tools"]}' } }))
-  await ui.press({ key: 'refresh' })
+  await ui.press({ key: 'model' })
+  await f.clock.settle()
   expect(f.state().models.map(model => model.name)).toContain('second')
   expect(f.writes).toEqual([])
   expect(f.state().connectionIssue).toBeUndefined()
-  expect(f.state().connected).toBe(true)
-  expect(await ui.find({ type: 'Text', text: 'Connected' })).toBeDefined()
+  expect(await warning()).toBeUndefined()
   await ui.unmount()
 })
 
@@ -453,6 +488,7 @@ test('Advanced saves only a valid Ollama address on Enter', async ($, on) => {
   expect(await ui.find({ key: 'endpoint' })).toBeUndefined()
   await ui.press({ key: 'settings' })
   await ui.press({ key: 'advanced' })
+  expect(await ui.find({ key: 'refresh' })).toBeUndefined()
   await ui.input({ key: 'endpoint', text: 'ftp://invalid', kind: 'change' })
   expect(writes).toEqual([])
   await ui.input({ key: 'endpoint', text: 'ftp://invalid' })
@@ -461,6 +497,28 @@ test('Advanced saves only a valid Ollama address on Enter', async ($, on) => {
   expect(values.get('connection-v1')).toBe(initial.endpoint)
   await ui.input({ key: 'endpoint', text: 'http://host:11434' })
   expect(values.get('connection-v1')).toBe('http://host:11434')
+  await ui.unmount()
+})
+
+test('saving an address replaces the old catalog and checks the selected model at the new address', async ($, on) => {
+  const f = setup(on, { ...initial, settingsOpen: true })
+  const endpoint = 'http://changed-host:11434'
+  const requests: string[] = []
+  f.http((_, e) => {
+    requests.push(e.url)
+    const models = e.url === endpoint + '/api/tags' ? [{ name: 'new-model' }] : []
+    return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ models, capabilities: ['tools'] }) } }
+  })
+  const ui = await $.ui.mount({ plugin: 'ollama', surface: 'desktop', component: 'AbovePrompt', requestId: 'save-address', props })
+  await ui.press({ key: 'advanced' })
+  expect(await ui.find({ key: 'refresh' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: 'Connected' })).toBeUndefined()
+  await ui.input({ key: 'endpoint', text: endpoint })
+  expect(requests).toContain(endpoint + '/api/tags')
+  expect(requests).toContain(endpoint + '/api/show')
+  expect(f.state().models.map(row => row.name)).toEqual(['first', 'new-model'])
+  expect(f.state().modelWindow?.endpoint).toBe(endpoint)
+  expect(f.writes).toEqual(['connection-v1'])
   await ui.unmount()
 })
 
@@ -535,7 +593,6 @@ test('native new alias keeps the current chat’s model even when another chat s
   expect(fixture.state().notice).toBe('')
   expect(requested).toContain('http://saved-ollama:11434/api/show')
   expect(requested.some(url => url.endsWith('/api/tags'))).toBe(false)
-  expect(fixture.state().connected).toBe(true)
   expect((await ui.find({ key: 'compact-mode' }))?.props).toMatchObject({ value: 'full' })
   await ui.unmount()
 })
@@ -565,8 +622,8 @@ test('a control drawn in the previous chat cannot change the resumed chat', asyn
   await current.unmount()
 })
 
-test('a slow connection refresh cannot replace a newer mode choice', async ($, on) => {
-  const fixture = setup(on, { ...initial, settingsOpen: true, connected: false })
+test('opening the picker on a slow connection cannot replace a newer mode choice', async ($, on) => {
+  const fixture = setup(on, { ...initial, settingsOpen: true })
   let release!: (value: unknown) => void
   let reached!: () => void
   const waiting = new Promise<void>(resolve => { reached = resolve })
@@ -574,12 +631,11 @@ test('a slow connection refresh cannot replace a newer mode choice', async ($, o
   fixture.connection(() => { reached(); return connection })
   fixture.http(() => ({ value: { status: 200, ok: true, headers: {}, text: '{"models":[]}' } }))
   const ui = await $.ui.mount({ plugin: 'ollama', surface: 'desktop', component: 'AbovePrompt', requestId: 'refresh-race', props })
-  await ui.press({ key: 'advanced' })
-  const refresh = ui.press({ key: 'refresh' })
+  await ui.press({ key: 'model' })
   await waiting
   await ui.select({ key: 'compact-mode', value: 'subagent' })
   release('http://localhost:11434')
-  await refresh
+  await fixture.clock.settle()
   expect(fixture.state().preferences.mode).toBe('subagent')
   expect(fixture.values.get('preferences:ui-test:mode')).toEqual({ version: 1, value: 'subagent' })
   expect((await ui.find({ key: 'compact-mode' }))?.props).toMatchObject({ value: 'subagent' })

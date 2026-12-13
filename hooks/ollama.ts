@@ -61,7 +61,7 @@ export async function showModel($: EngineInterface, connection: Connection, name
   return { name, ...parsed, contextLength: cloud ? parsed.contextLength : parsed.parameterContext ?? 0, maximumContext: parsed.contextLength || undefined, isCloud: cloud }
 }
 
-export type Discovery = { models: OllamaModel[]; complete: boolean; connected: boolean; connectionIssue?: string }
+export type Discovery = { models: OllamaModel[]; complete: boolean; connectionIssue?: string }
 
 // Only a live response from the configured endpoint confirms connectivity.
 async function readTags($: EngineInterface, connection: Connection): Promise<
@@ -83,10 +83,10 @@ export async function discoverModels($: EngineInterface, connection: Connection)
     connection.base === 'https://ollama.com' ? undefined : $.http.fetch(CLOUD_CATALOG)
       .then(response => response.ok ? tagModels(response.text, true) : undefined).catch(() => undefined),
   ])
-  if ('connectionIssue' in tags) return { models: catalog ?? [], complete: false, connected: false, ...tags }
+  if ('connectionIssue' in tags) return { models: catalog ?? [], complete: false, ...tags }
   // Details are loaded only for the selected model. A public cloud entry
   // carries its advertised context even when it also appears in local tags.
-  return { models: mergeModels(catalog ?? [], tags.models), complete: catalog !== undefined || connection.base === 'https://ollama.com', connected: true }
+  return { models: mergeModels(catalog ?? [], tags.models), complete: catalog !== undefined || connection.base === 'https://ollama.com' }
 }
 
 export async function prepareRequest(

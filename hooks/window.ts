@@ -3,7 +3,7 @@ import type { EngineInterface } from 'claude-code'
 import type { ModelWindow, OllamaModel, Preferences } from '../types'
 import { getConnection, OllamaConnectionError, OllamaRequestError, runningContext, showModel } from './ollama'
 import type { Connection } from './ollama'
-import { cachedModels, invalidateStaleConnection } from './discovery'
+import { cachedModels } from './discovery'
 import { getPreferences, updateView } from './runtime'
 import { isCloudModel, mergeModels } from './catalog'
 
@@ -172,13 +172,12 @@ export async function refreshConfiguredWindow($: EngineInterface, options: Windo
   if (version !== revision || owner !== await $.session.id()) return window
   const live = info instanceof Error ? undefined : info
   const failure = info instanceof OllamaConnectionError ? info : undefined
-  if (failure || live) invalidateStaleConnection(connection.base, Boolean(live))
   if (full) configured = window
   try {
     await updateView($, current => {
       if (current.owner !== owner || current.endpoint !== connection.base || version !== revision) return current
       const state = { ...current, modelWindow: window, notice: prepared ? '' : current.notice }
-      if (failure) return { ...state, connected: false, connectionIssue: failure.message }
+      if (failure) return { ...state, connectionIssue: failure.message }
       if (info instanceof OllamaRequestError && info.response.status === 404) {
         return { ...state, models: current.models.filter(row => row.name !== window.model) }
       }
@@ -186,7 +185,7 @@ export async function refreshConfiguredWindow($: EngineInterface, options: Windo
       const models = mergeModels([live], current.models)
       // A working model does not necessarily grant access to the model list.
       if (current.connectionIssue && current.connectionIssue !== new OllamaConnectionError(connection.base).message) return { ...state, models }
-      return { ...state, models, connected: true, connectionIssue: undefined }
+      return { ...state, models, connectionIssue: undefined }
     })
   } finally {
     if (full) await sync($)

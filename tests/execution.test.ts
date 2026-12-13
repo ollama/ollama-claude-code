@@ -39,7 +39,7 @@ function fixture(mode: Preferences['mode'] = 'full', reporting = false) {
     env: { get: async () => undefined },
     settings: { read: async () => ({}) },
     state: {
-      get: async (ref: { key: string }) => states.get(ref.key) ?? { value: ref.key === 'view' ? { shape: 'view-v2', value: { preferences, models: [], connected: true, endpoint: '', settingsOpen: false, notice: '' } } : undefined, version: 0 },
+      get: async (ref: { key: string }) => states.get(ref.key) ?? { value: ref.key === 'view' ? { shape: 'view-v2', value: { preferences, models: [], endpoint: '', settingsOpen: false, notice: '' } } : undefined, version: 0 },
       set: async (ref: { key: string }, value: unknown) => {
         if (!reporting) throw new Error('Optional UI unavailable')
         const version = (states.get(ref.key)?.version ?? 0) + 1
@@ -1112,14 +1112,13 @@ test('a retry after Ollama restarts clears its connection warning and keeps othe
   await f.step(f.id, 'claude-native', async model => {
     const failure = await f.send(model)
     expect((await readView(f.engine)).connectionIssue).toBe(failure.deny)
-    expect((await readView(f.engine)).connected).toBe(false)
   })
   f.engine.http.fetch = online
   await updateView(f.engine, state => ({ ...state, notice: 'Another notice' }))
   await f.step(`${f.id}-retry`, 'claude-native', async model => {
     expect(await f.send(model)).toBe(ok)
   })
-  expect(await readView(f.engine)).toMatchObject({ connected: true, notice: 'Another notice' })
+  expect(await readView(f.engine)).toMatchObject({ notice: 'Another notice' })
   expect((await readView(f.engine)).connectionIssue).toBeUndefined()
 })
 

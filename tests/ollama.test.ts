@@ -98,9 +98,8 @@ test('the picker filters advertised capabilities and merges local and cloud list
     ] }) }
     throw new Error('Only tags are needed for the picker')
   } } } as unknown as EngineInterface
-  const { models, complete, connected } = await discoverModels(engine, local)
+  const { models, complete } = await discoverModels(engine, local)
   expect(complete).toBe(true)
-  expect(connected).toBe(true)
   expect(models.map(model => model.name)).toEqual(['gemma:31b-cloud', 'glm:cloud', 'local'])
   expect(models[1]).toMatchObject({ efforts: [], contextLength: 32768, isCloud: true })
   expect(models[0]?.isCloud).toBe(true)

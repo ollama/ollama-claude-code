@@ -2,7 +2,6 @@ import type { EngineInterface, Hook, HttpResponse } from 'claude-code'
 import type { OllamaModel, Thinking } from '../types'
 import { getPreferences, readView, updateView } from './runtime'
 import { getConnection, prepareRequest, OllamaConnectionError, OllamaRequestError } from './ollama'
-import { invalidateStaleConnection } from './discovery'
 import type { Connection } from './ollama'
 import { matchingReply, toOllamaBody, toolResultsMatch, wholeRequest, withoutUnsignedThinking } from './route'
 import { captureWindow, releaseWindow } from './window'
@@ -71,7 +70,6 @@ async function fail($: EngineInterface, run: Run, phase: string, reason: string,
     : phase === 'history' ? `Ollama history failed: ${detail}`
     : `Ollama ${phase} failed${status ? ` (HTTP ${status})` : ''}: ${detail} Choose a model with /ollama model, then start a new turn.`
   const model = label(run.model)
-  if (phase === 'connection' && run.connection) invalidateStaleConnection(run.connection.base, false)
   try {
     const requestId = response ? header(response.headers, 'x-request-id') || null : run.requestId ?? null
     const responseBody = redactResponseBody(response, run.connection?.key)
@@ -102,7 +100,7 @@ async function fail($: EngineInterface, run: Run, phase: string, reason: string,
           if (phase === 'connection') {
             if (!run.connection) return { ...current, notice: detail }
             if (current.endpoint && current.endpoint !== run.connection.base) return current
-            return { ...current, connected: false, connectionIssue: detail, notice: '' }
+            return { ...current, connectionIssue: detail, notice: '' }
           }
           const hint = phase === 'history' ? '' : ' Choose a model with /ollama model.'
           return { ...current, notice: `Ollama ${model} · ${phase}${status ? ` · HTTP ${status}` : ''}: ${detail}${hint}` }
@@ -599,9 +597,8 @@ async function sendToOllama($: Parameters<Hook<'http.fetch'>>[0], run: Run, conn
     accepted()
     if (run.previousConnectionIssue && run.previousConnectionIssue === new OllamaConnectionError(connection.base).message) {
       const base = connection.base
-      invalidateStaleConnection(base, true)
       await updateView($, state => state.owner === run.sessionId && state.endpoint === base && state.connectionIssue === run.previousConnectionIssue
-        ? { ...state, connected: true, connectionIssue: undefined } : state).catch(() => undefined)
+        ? { ...state, connectionIssue: undefined } : state).catch(() => undefined)
       run.previousConnectionIssue = undefined
     }
     // A success on this model retires the failure notice it found showing,

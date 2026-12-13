@@ -28,7 +28,6 @@ export type ViewState = {
   owner?: string
   preferences: Preferences
   models: OllamaModel[]
-  connected: boolean
   connectionIssue?: string
   routingWarning?: { turnId: string; model: string; worker: boolean }
   endpoint: string

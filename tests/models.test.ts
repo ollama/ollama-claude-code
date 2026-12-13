@@ -12,7 +12,6 @@ test('the guard recognizes configured, cached and legacy names without modifying
   const engine = {
     session: { id: async () => 'guard' },
     env: { get: async () => undefined },
-    clock: { now: async () => 0 },
     http: { fetch: async (url: string) => ({ ok: true, text: JSON.stringify({ models: url.startsWith(base) ? [{ name: 'cached:cloud' }] : [] }) }) },
     store: { get: async (key: string) => values.get(key) },
     state: { get: async () => ({ value: { shape: 'view-v2', value: { endpoint: base, models: [] } }, version: 0 }) },

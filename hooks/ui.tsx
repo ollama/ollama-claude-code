@@ -15,7 +15,6 @@ type UIActions = {
   setOpenMenu: (open: OpenMenu) => Promise<void>
   setEndpoint: (endpoint: string) => Promise<void>
   setContext: (value: string) => Promise<void>
-  refresh: () => Promise<void>
 }
 
 // Desktop measures box widths in character cells. This matches its 28 px control height.
@@ -61,12 +60,13 @@ export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>
   const model = preferences.model
   const effort = preferences.mode === 'full' ? preferences.fullEffort : preferences.subagentEffort
   const selected = state.models.find(one => one.name === model)
+  const window = state.modelWindow?.model === model && state.modelWindow.endpoint === state.endpoint ? state.modelWindow : undefined
   function modelOptions() {
     const rows = state.openMenu?.key === 'model' ? modelChoices(state.models, model) : selected ? [selected] : []
     const options = rows.map(one => ({ value: one.name, label: modelLabel(one) }))
     if (!model) options.unshift({ value: '', label: 'Choose model' })
     else if (!selected) {
-      const checked = state.connected || state.connectionIssue || state.models.length
+      const checked = window || state.connectionIssue || state.models.length
       options.unshift({ value: model, label: checked ? `${model} (unavailable)` : model })
     }
     return options
@@ -115,7 +115,6 @@ export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>
       </Box>
     </Box>
   }
-  const window = state.modelWindow?.model === model && state.modelWindow.endpoint === state.endpoint ? state.modelWindow : undefined
   const contextValue = String(window?.override ?? 'auto')
   const native = preferences.mode === 'subagent'
   const modelId = !preferences.enabled ? '' : native ? await $.session.model().catch(() => '') : model
@@ -172,11 +171,8 @@ export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>
             {model ? field('Context length', label => <Select key={`context-${state.endpoint}-${model}`} label={label} value={contextValue}
               options={contextLengthOptions(window)}
               onSelect={value => value !== contextValue ? actions.setContext(value) : undefined} />) : null}
-            {field('Ollama address', label => <Box key="connection" flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1}>
-              <Input key="endpoint" label={label} value={state.endpoint} placeholder="http://localhost:11434" submitLabel={isTerminal ? '' : 'Save'} onSubmit={actions.setEndpoint} />
-              {state.connected ? <Text key="connection-status" dimColor>Connected</Text> : null}
-              <Button key="refresh" plain label="Refresh" onPress={actions.refresh} />
-            </Box>)}
+            {field('Ollama address', label => <Input key="endpoint" label={label} value={state.endpoint}
+              placeholder="http://localhost:11434" submitLabel={isTerminal ? '' : 'Save'} onSubmit={actions.setEndpoint} />)}
           </Box> : null}
         </Box>
       ) : null}

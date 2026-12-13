@@ -34,7 +34,7 @@ An in-app branch inherits the current chat’s settings. When you run `claude --
 
 **Full** checks the selected model at startup. **Subagents** waits until you start a subagent or open Ollama settings. **Off** makes no Ollama requests at startup.
 
-Open `/ollama model` to browse and search local and cloud models. The mod loads the list on demand and keeps it in memory. If you restart offline, your selected model stays saved. Use **Advanced → Refresh** when you reconnect to reload the list.
+Open `/ollama model` to browse and search local and cloud models. The picker shows the last list from memory and checks for changes in the background each time you open it. If Ollama is offline, the bar shows the error and keeps your selection. Reopen the picker to retry.
 
 Choosing a model in the picker or with `/ollama model MODEL` checks it with Ollama, even when routing is **Off**. If the model is missing, unreachable, or lacks tool support, your chat and new-chat defaults keep their previous settings.
 

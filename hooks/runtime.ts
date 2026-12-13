@@ -6,7 +6,7 @@ import type { Preferences, ViewState } from '../types'
 const view = atom({ plugin: 'ollama', key: 'view' } as const, {
   owner: '',
   preferences: DEFAULT_PREFERENCES,
-  models: [], connected: false, endpoint: '', settingsOpen: false, openMenu: null, notice: '',
+  models: [], endpoint: '', settingsOpen: false, openMenu: null, notice: '',
 } as ViewState, { shape: 'view-v2' })
 
 function desktopOwner(value: unknown): value is string {
