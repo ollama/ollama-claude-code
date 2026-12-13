@@ -81,12 +81,22 @@ test('a new chat keeps its defaults in memory until a user edits its settings', 
   on('store.keys', () => ({ value: [...f.values.keys()] }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('turn.step', async function* (_, e) {
+    yield { kind: 'text', index: 0, text: 'done' }
+    return { turnId: e.turnId, index: e.index, answer: 'done', toolUses: [], stopReason: 'end_turn', usage: null }
+  })
+  on('turn.complete', (_, e) => ({ text: e.answer }))
   await $.session.start({ cwd: '/project', surface: 'terminal', isInteractive: true })
   const ui = await $.ui.mount({ plugin: 'ollama', surface: 'terminal', component: 'AbovePrompt', requestId: 'untouched', props })
   await ui.press({ key: 'settings' })
   f.values.set('preference-defaults-v1', { version: 2, value: { ...defaults, enabled: true, model: 'second' } })
+  f.reads.length = 0
   await $.prompt.submit({ text: 'hello', wait: false, origin: { kind: 'composer' } })
+  for await (const _ of $.turn.step({ turnId: 'untouched', index: 0, model: 'claude-native', messageCount: 1 })) { /* drain */ }
+  await $.turn.complete({ turnId: 'untouched', answer: 'done', durationMs: 1, isAborted: false, reason: 'answer' })
   await ui.redraw(props)
+  expect(f.reads.length).toBeLessThanOrEqual(4)
+  expect(f.reads.some(key => key.startsWith('preferences:untouched:'))).toBe(false)
   expect(f.state().preferences).toEqual(defaults)
   expect(f.writes).toEqual([])
   await $.command.run({ command: 'ollama', args: 'subagent', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
@@ -408,6 +418,9 @@ test('only enabled chats with Agent get a system hint and submitted messages sta
 
 test('the bar follows changes from another process on the next prompt', async ($, on) => {
   const f = setup(on, { ...initial, preferences: { ...initial.preferences, enabled: false } }, 'claude-desktop')
+  const defaults = f.values.get('preferences:ui-test')
+  f.values.delete('preferences:ui-test')
+  f.values.set('preference-defaults-v1', defaults)
   f.http(() => ({ value: { status: 200, ok: true, headers: {}, text: '{"models":[],"capabilities":["tools"]}' } }))
   on('settings.read', () => ({ value: {} }))
   on('prompt.submit', (_, e) => ({ text: e.text }))
@@ -419,6 +432,7 @@ test('the bar follows changes from another process on the next prompt', async ($
   const reads = f.reads.length
   await ui.redraw(props)
   expect(f.reads).toHaveLength(reads)
+  f.values.set('preferences:ui-test', defaults)
   f.values.set('preferences:ui-test:enabled', { version: 1, value: true })
   await prompt()
   await ui.redraw(props)

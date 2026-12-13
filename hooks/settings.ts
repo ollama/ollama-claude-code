@@ -84,11 +84,12 @@ function envelope(value: unknown, allowV2 = false): { version: 1 | 2; value: unk
   return { version: value.version, value: value.value }
 }
 
-// Read every field before initializing anything, so damaged or orphaned records
-// cannot be silently replaced by defaults. Store failures propagate to the UI.
-async function readStored($: EngineInterface, sessionId: string): Promise<SavedPreferences | undefined> {
+// A save creates the base before any field. Check for orphaned fields on
+// first load and before writes, then just watch for a base in untouched chats.
+async function readStored($: EngineInterface, sessionId: string, knownEmpty = false): Promise<SavedPreferences | undefined> {
   const base = key(sessionId)
   const saved = await $.store.get(base)
+  if (saved === undefined && knownEmpty) return
   const record = saved === undefined ? undefined : preferenceRecord(saved)
   const keys = !record || (record.version === 1 && !record.value.model) ? storedFields : fields
   for (const field of keys) {
@@ -116,7 +117,7 @@ async function readDefaults($: EngineInterface): Promise<SavedPreferences> {
 
 // Keep the active chat's starting choices stable if a different chat changes
 // the defaults. Preserve a null model so the first mode change still follows it.
-let inherited: { id: string; value?: SavedPreferences } | undefined
+let inherited: { id: string; value?: SavedPreferences; knownEmpty?: boolean } | undefined
 
 export function forgetInheritedPreferences(): void {
   inherited = undefined
@@ -136,7 +137,8 @@ export async function loadSavedPreferences($: EngineInterface, sessionId: string
   const chat = inherited
   const release = await lock(`chat:${chatKey}`)
   try {
-    const saved = await readStored($, sessionId)
+    const saved = await readStored($, sessionId, chat.knownEmpty)
+    chat.knownEmpty = !saved
     if (saved) return saved
     if (!chat.value) {
       const source = sourceId && sourceId !== sessionId ? await readStored($, sourceId) : undefined
