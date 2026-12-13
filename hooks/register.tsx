@@ -9,7 +9,6 @@ import {
 } from './runtime'
 import { modeLabels, renderUI } from './ui'
 import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, forgetChat, recordResponse } from './execution'
-import { flushTemplates, moveLegacyTemplates } from './templates'
 import { lookupWindow, refreshConfiguredWindow, resetWindows, saveModelWindow } from './window'
 import { composeRoutingContext, forgetRoutingContext, submitRoutingContext, refreshQueuedRoutingContext } from './context'
 import { connectionAddress } from './route'
@@ -138,8 +137,12 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     if (await isLaunched($)) return next(e)
     await resetWindows($, true).catch(() => undefined)
-    // Shrink a store left large by earlier versions before startup reads it.
-    await moveLegacyTemplates($).catch(() => undefined)
+    // Discard old request caches without reading or migrating their contents.
+    for (const key of await $.store.keys().catch(() => [])) {
+      if (key.startsWith('request-template-v1:') || key === 'request-template-index-v1') {
+        await $.store.delete(key).catch(() => undefined)
+      }
+    }
     const started = await next(e)
     await $.command.register({ name: 'ollama', description: 'Configure Ollama for this chat', argumentHint: '[model [MODEL] | full | subagent | off]', immediate: true })
     await refresh($).catch(() => undefined)
@@ -166,9 +169,7 @@ export const register: Register = on => {
     forgetChat(e.sessionId)
     forgetRoutingContext(e.sessionId)
     await resetWindows($).catch(() => undefined)
-    const ended = await next(e)
-    await flushTemplates()
-    return ended
+    return next(e)
   })
 
   on('command.run', async ($, e, next) => {

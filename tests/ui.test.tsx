@@ -59,6 +59,19 @@ function setup(on: On, initialState = initial, entrypoint?: string) {
   }
 }
 
+test('startup discards old request caches without reading the prompts or changing settings', async ($, on) => {
+  const f = setup(on, { ...initial, preferences: { ...initial.preferences, enabled: false } })
+  const before = [...f.values]
+  const legacy = 'request-template-v1:["ui-test","main"]'
+  f.values.set(legacy, { version: 1, system: 'private', tools: [] })
+  f.values.set('request-template-index-v1', [{ key: 'ui-test', slot: 0 }])
+  on('store.keys', () => ({ value: [...f.values.keys()] }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/project', surface: 'terminal', isInteractive: true })
+  expect(f.reads).not.toContain(legacy)
+  expect([...f.values]).toEqual(before)
+})
+
 test('Ollama commands leave the native model selection alone', async ($, on) => {
   const f = setup(on)
   const commands: string[] = []

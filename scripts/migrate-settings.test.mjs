@@ -41,17 +41,17 @@ test('uses ollama-chat on a legacy install and ignores its stale snapshot after 
   }
 })
 
-test('copies every store value and plugin configuration without touching source or enablement', async t => {
+test('copies settings without request caches and preserves the source and enablement', async t => {
   const f = await fixture(t)
   const store = {
     'preferences:chat': { version: 1, value: { enabled: true, mode: 'subagent', full: 'a', subagent: 'b' } },
     'preference-defaults-v1': { version: 1, value: { enabled: false, mode: 'full', full: 'a', subagent: 'b' } },
     'native-model-v1:last': 'opus', 'chat-owner-v1:raw': 'desktop:logical',
-    'request-template-v1:chat': { version: 1, system: 'exact', tools: [] },
     'connection-v1': 'http://localhost:11434', unknownFutureKey: { preserve: [1, null, false] },
   }
   const settings = { model: 'sonnet', enabledPlugins: { [oldId]: false }, pluginConfigs: { [oldId]: { options: { modelCatalog: '[]' } }, unrelated: { options: { a: true } } } }
-  await write(f.sourceFile, store)
+  await write(f.sourceFile, { ...store, 'request-template-v1:chat': { version: 1, system: 'exact', tools: [] } })
+  await write(f.destinationFile, { 'request-template-index-v1': [{ key: 'chat', slot: 0 }] })
   await write(f.settingsFile, settings)
   const original = await fs.readFile(f.sourceFile, 'utf8')
   const result = await migrateSettings(f)

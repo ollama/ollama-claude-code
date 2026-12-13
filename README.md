@@ -28,6 +28,8 @@ The mod applies your Ollama model and effort when it sends a request to Ollama. 
 
 New chats inherit your last saved model, mode, and effort. Resuming an existing chat restores its own setup. With **Off** selected, startup makes no Ollama requests. Otherwise, startup checks just the selected model. Open `/ollama model` to browse and search local and cloud models. Some local models only report tool support when selected. If a model reports that it can’t run tools, the picker keeps your previous choice. Use **Advanced → Refresh** to reload the list.
 
+The mod keeps system prompts, tool definitions, and conversation history in memory only. Claude Code manages its own transcripts. If Claude Code resumes a chat with only a partial request after the mod reloads, the mod stops before sending it to either provider. Start a new chat to continue with Ollama.
+
 The settings panel shows the Ollama model and its supported effort options. The mode selector stays in the status bar while settings are open. Select the X to close the panel. Errors remain visible when settings are closed.
 
 Open **Advanced** for context length and the Ollama address. Context length defaults to **Auto**. It follows Ollama's running allocation, the model's configured context length or the cloud model's reported limit. When Ollama hasn't reported a size, the mod leaves the host limit alone. Choose a smaller limit under **Advanced** to cap the current model at this address. Select **Auto** to clear the override.

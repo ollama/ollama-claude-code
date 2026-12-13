@@ -7,10 +7,7 @@ import type { Connection } from './ollama'
 import { matchingReply, toOllamaBody, toolResultsMatch, wholeRequest, withoutUnsignedThinking } from './route'
 import { captureWindow, releaseWindow } from './window'
 import { isOllamaModel } from './models'
-import { forgetTemplate, loadTemplate, saveTemplate } from './templates'
 import { redactResponseBody } from './diagnostics'
-
-export { moveLegacyTemplates } from './templates'
 
 type Body = Parameters<typeof toOllamaBody>[0]
 type HistoryEntry = {
@@ -120,10 +117,8 @@ function historyKey(sessionId: string, loop: string): string {
   return JSON.stringify([sessionId, loop])
 }
 
-// A chat's last request stays in memory for its continuations, the whole
-// conversation for a routed chat. Once its session ends (a terminal /clear
-// or /resume keeps the process), a later resume rebuilds from the saved
-// template instead. Subagents still running keep theirs until they complete.
+// Request data lives only in memory. /clear and /resume can keep this process
+// running, so release the old chat here. Active workers finish independently.
 export function forgetChat(sessionId: string): void {
   history.delete(historyKey(sessionId, MAIN))
   noticeRevisions.delete(sessionId)
@@ -140,24 +135,21 @@ function templateOnly({ system, tools }: Body): HistoryEntry {
   return { request: { system, tools } }
 }
 
-function remember($: EngineInterface, run: Run, loop: string, body: Body): void {
+function remember(run: Run, loop: string, body: Body): void {
   if (run.retired) return
   const key = historyKey(run.sessionId, loop)
   history.set(key, run.model ? { request: body, turnId: run.turnId, rows: [] } : templateOnly(body))
-  // Cache only the exact system/tool template, never messages or HTTP headers.
-  // Do not hold an accepted native stream open for optional disk persistence.
-  void saveTemplate($, key, body).catch(() => undefined)
 }
 
-async function continuesRememberedReply($: EngineInterface, entry?: HistoryEntry): Promise<boolean> {
-  if (!entry?.replyUuid) return false
+async function continuesRememberedReply($: EngineInterface, entry: HistoryEntry): Promise<boolean> {
+  if (!entry.replyUuid) return false
   const following = await $.session.messages({ after: entry.replyUuid }).catch(() => undefined)
   // A rewind or compaction can remove the row. A later native reply can pass it.
   // The host caps a ranged read at 4096 rows, so a full page cannot prove it is current.
   return Array.isArray(following) && following.length < 4096 && following.every(row => row.role === 'user')
 }
 
-async function forwardNative($: EngineInterface, run: Run, loop: string, e: Parameters<Hook<'http.fetch'>>[1], next: Parameters<Hook<'http.fetch'>>[2], body: Body) {
+async function forwardNative(run: Run, loop: string, e: Parameters<Hook<'http.fetch'>>[1], next: Parameters<Hook<'http.fetch'>>[2], body: Body) {
   // The native engine resolves aliases when starting a step; raw HTTP cannot.
   // body is this request parsed once already; a cleaned copy keeps its model.
   if (body.model === 'default') return { deny: CHOOSE_NATIVE }
@@ -165,7 +157,7 @@ async function forwardNative($: EngineInterface, run: Run, loop: string, e: Para
   // Only a later Ollama continuation reads this, and it takes the messages from
   // the transcript. Keep the system prompt and tools, not the conversation.
   if (result.value?.ok && (body.thread === undefined || body.thread.type === 'create') && body.system !== undefined) {
-    remember($, run, loop, body)
+    remember(run, loop, body)
   }
   return result
 }
@@ -355,10 +347,11 @@ export async function executionComplete($: Parameters<Hook<'turn.complete'>>[0],
     return result
   } finally {
     if (agent && current()) {
+      // A late HTTP response must not restore this worker's discarded history.
+      run.retired = true
       agents.delete(agent)
       if (inFlight.get(agent) === run) inFlight.delete(agent)
       history.delete(historyKey(run.sessionId, agent))
-      void forgetTemplate($, historyKey(run.sessionId, agent)).catch(() => undefined)
       await releaseWindow($, run).catch(() => undefined)
     } else if (!agent && current()) {
       const entry = history.get(historyKey(run.sessionId, MAIN))
@@ -476,7 +469,7 @@ export async function executionFetch($: Parameters<Hook<'http.fetch'>>[0], e: Pa
     if (!matchesStepModel(body.model, run.stepModel) || auxiliary || !knownConversation) return next(e)
     const cleaned = withoutUnsignedThinking(body)
     const request = cleaned ? { ...e, init: { ...e.init, body: cleaned } } : e
-    return forwardNative($, run, loop, request, next, body)
+    return forwardNative(run, loop, request, next, body)
   }
   if (auxiliary || !knownConversation) {
     const cleaned = withoutUnsignedThinking(body)
@@ -498,16 +491,18 @@ export async function executionFetch($: Parameters<Hook<'http.fetch'>>[0], e: Pa
     if (typeof restored === 'string') return fail($, run, 'history', restored)
     whole = restored
   }
-  return sendToOllama($, run, run.connection, whole, next, () => remember($, run, loop, whole))
+  return sendToOllama($, run, run.connection, whole, next, () => remember(run, loop, whole))
 }
 
 async function continuation($: EngineInterface, run: Run, loop: string, body: Body, signal: AbortSignal): Promise<Body | string> {
-  const key = historyKey(run.sessionId, loop)
-  const entry = history.get(key)
+  const entry = history.get(historyKey(run.sessionId, loop))
+  // Claude's transcript omits the system prompt and tool definitions. After
+  // a reload we need a fresh full request before we can handle a delta.
+  if (!entry) return 'The original request is no longer in memory.'
   const added = body.messages ?? []
   const userUpdate = added.some(message => message.role === 'user') &&
     added.every(message => message.role === 'user' || message.role === 'system')
-  const sameTurn = entry?.turnId !== undefined && entry.turnId === run.turnId
+  const sameTurn = entry.turnId !== undefined && entry.turnId === run.turnId
   const current = loop === MAIN && userUpdate && await continuesRememberedReply($, entry)
   // Main replies must still belong to this branch. Workers can keep running
   // after the chat changes, and workflows have no readable transcript.
@@ -521,8 +516,7 @@ async function continuation($: EngineInterface, run: Run, loop: string, body: Bo
   }
   if (run.workflow) return 'The workflow agent’s previous reply could not be matched to this request.'
 
-  const before: Body | undefined = entry?.request ?? await loadTemplate($, key).catch(() => undefined)
-  if (!before) return 'The conversation template is unavailable.'
+  const before = entry.request
   if (signal.aborted || run.sessionId !== await $.session.id()) return 'The chat changed before its continuation could be sent.'
 
   // Read just the reply when the prefix is still valid. The API may expand
@@ -538,7 +532,7 @@ async function continuation($: EngineInterface, run: Run, loop: string, body: Bo
   const messages = Array.isArray(transcript) ? transcript : []
   const lastAssistant = messages.findLastIndex(message => message.role === 'assistant')
   const reply = messages[lastAssistant]
-  if (!reply) return run.worker && entry?.rows?.length
+  if (!reply) return run.worker && entry.rows?.length
     ? 'The subagent’s previous reply could not be matched to this request.' : 'The previous assistant response is unavailable.'
   if (userUpdate) {
     if (!toolResultsMatch(reply, added)) return 'The tool results do not match the previous assistant response.'

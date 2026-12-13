@@ -1,9 +1,8 @@
 import { expect, test } from 'claude-code/testing'
 import type { EngineInterface, Hook } from 'claude-code'
 import type { Preferences } from '../hooks/settings'
-import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, forgetChat, moveLegacyTemplates, recordResponse } from '../hooks/execution'
+import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, forgetChat, recordResponse } from '../hooks/execution'
 import { readView, updateView } from '../hooks/runtime'
-import { flushTemplates, loadTemplate } from '../hooks/templates'
 
 // Direct hook fixtures exercise the local routing decisions. They do not claim
 // to simulate native transport, permissions or the host's streaming reader.
@@ -24,11 +23,10 @@ function fixture(mode: Preferences['mode'] = 'full', reporting = false) {
   const stored = new Map<string, unknown>([[`preferences:${id}`, { version: 1, value: preferences }]])
   const states = new Map<string, { value: unknown; version: number }>()
   const logs: { text: string; to: string }[] = []
-  const files = new Map<string, string>()
   const writes: string[] = []
   const store = {
     get: async (key: string) => stored.get(key),
-    set: async (key: string, value: unknown) => { stored.set(key, value) },
+    set: async (key: string, value: unknown) => { writes.push(key); stored.set(key, value) },
     keys: async () => [...stored.keys()],
     delete: async (key: string) => { stored.delete(key) },
   }
@@ -36,10 +34,7 @@ function fixture(mode: Preferences['mode'] = 'full', reporting = false) {
     ui: { log: (text: string, options?: { to?: string }) => logs.push({ text, to: options?.to ?? 'transcript' }) },
     session: { id: async () => sessionId, model: async () => sessionModel, messages: async () => [{ role: 'user', content: 'hello' }, { role: 'assistant', content: [{ type: 'text', text: 'previous reply' }] }] },
     store,
-    fs: {
-      write: async (path: string, text: string) => { writes.push(path); files.set(path, text) },
-      read: async (path: string) => { const text = files.get(path); if (text === undefined) throw new Error(`ENOENT: ${path}`); return text },
-    },
+    fs: { write: async (path: string) => { writes.push(path) } },
     process: { hookEnv: async () => ({ CLAUDE_PLUGIN_DATA: '/plugin-data' }) },
     env: { get: async () => undefined },
     settings: { read: async () => ({}) },
@@ -94,15 +89,8 @@ function fixture(mode: Preferences['mode'] = 'full', reporting = false) {
       (async () => { await action?.(); return { text: 'done' } }) as unknown as Parameters<Hook<'turn.complete'>>[2])
   }
 
-  // The template file this chat loop's index entry names, parsed.
-  function savedTemplate(loop = 'main'): Record<string, unknown> | undefined {
-    const index = (stored.get('request-template-index-v1') ?? []) as { key: string; slot: number }[]
-    const slot = index.find(entry => entry.key === JSON.stringify([sessionId, loop]))?.slot
-    const text = slot === undefined ? undefined : files.get(`/plugin-data/request-templates/${slot}.json`)
-    return text === undefined ? undefined : JSON.parse(text)
-  }
   return {
-    id, engine, preferences, store, stored, files, writes, savedTemplate, controller, sent, transport, logs,
+    id, engine, preferences, stored, writes, controller, sent, transport, logs,
     request, step, send, continueWith, run, finish,
     setSessionId: (value: string) => { sessionId = value },
     setSessionModel: (value: string) => { sessionModel = value },
@@ -177,8 +165,7 @@ test('HTTP failures stop routed requests, retain Ollama selection, and never rep
     }, undefined, 1)
     expect(f.sent).toHaveLength(1)
     expect(f.sent[0]?.url).toBe('http://127.0.0.1:11434/v1/messages')
-    await flushTemplates()
-    expect(f.savedTemplate()).toBeUndefined()
+    expect(f.writes).toEqual([])
     expect(f.sent[0]?.init?.headers?.authorization).toBe(undefined)
     expect(f.sent[0]?.init?.headers?.['x-api-key']).toBe(undefined)
     // A fresh turn captures an explicit model change without inheriting failure.
@@ -256,7 +243,7 @@ test('two forked skills in flight leave their requests unrouted', async () => {
   expect(f.sent.map(request => [request.url, bodyOf(request).model])).toEqual([['https://api.anthropic.com/v1/messages', 'claude-native']])
 })
 
-test('a late worker completion cannot end a replacement turn or delete its template', async () => {
+test('a worker keeps its own history until the matching turn completes', async () => {
   for (const duringCallback of [false, true]) {
     const f = fixture('subagent', true)
     const agentId = `${f.id}-worker`
@@ -274,12 +261,15 @@ test('a late worker completion cannot end a replacement turn or delete its templ
     }, agentId)
     if (duringCallback) await f.finish(old, agentId, send)
     else await send()
-    await flushTemplates()
     expect(bodyOf(f.sent[0]).model).toBe('replacement')
-    expect(f.savedTemplate(agentId)).toBeDefined()
+    await f.step(replacement, 'claude-native', async model => {
+      expect(await f.continueWith(model, undefined, agentId)).toBe(ok)
+    }, agentId, 1)
     await f.finish(replacement, agentId)
-    await flushTemplates()
-    expect(f.savedTemplate(agentId)).toBeUndefined()
+    await f.step(`${f.id}-later`, 'claude-native', async model => {
+      expect((await f.continueWith(model, undefined, agentId)).deny).toContain('Rerun this subagent.')
+    }, agentId)
+    expect(f.sent).toHaveLength(2)
   }
 })
 
@@ -527,7 +517,7 @@ test('a continuation reads the recent reply and falls back if the host only retu
 })
 
 test('a fresh turn sends the exact user and system update once with its conversation history', async () => {
-  for (const history of ['live', 'reloaded', 'rewound', 'advanced'] as const) {
+  for (const history of ['live', 'rewound', 'advanced'] as const) {
     const f = fixture()
     const system = [{ type: 'text', text: 'original system' }]
     const tools = [{ name: 'Read', input_schema: {} }]
@@ -551,20 +541,14 @@ test('a fresh turn sends the exact user and system update once with its conversa
       return [...prefix, lastReply, followUp]
     }) as unknown as typeof f.engine.session.messages
 
-    if (history === 'reloaded') {
-      f.stored.set(`request-template-v1:${JSON.stringify([f.id, 'main'])}`, { version: 1, system, tools })
-    } else {
-      await f.step(f.id, 'claude-original', async model => {
-        await f.send(model, { thread: { type: 'create' }, system, tools, messages: [first, earlierUpdate] })
-      })
-      await executionComplete(f.engine, { turnId: f.id, answer: '37', durationMs: 1, isAborted: false, reason: 'answer' },
-        (async () => ({ text: '37' })) as unknown as Parameters<Hook<'turn.complete'>>[2])
-    }
-    const priorRequests = f.sent.length
+    await f.step(f.id, 'claude-original', async model => {
+      await f.send(model, { thread: { type: 'create' }, system, tools, messages: [first, earlierUpdate] })
+    })
+    await f.finish(f.id)
     await f.step(`${f.id}-next`, 'claude-original', async model => {
       expect(await f.send(model, { thread: { type: 'continue', previous_message_id: 'msg_previous' }, messages: [decorated, effort] })).toBe(ok)
     })
-    expect(f.sent).toHaveLength(priorRequests + 1)
+    expect(f.sent).toHaveLength(2)
     expect(f.sent.at(-1)?.url).toBe('http://127.0.0.1:11434/v1/messages')
     const sent = bodyOf(f.sent.at(-1))
     expect(sent.thread).toBeUndefined()
@@ -574,15 +558,14 @@ test('a fresh turn sends the exact user and system update once with its conversa
   }
 })
 
-test('cached and restored tool continuations must match the preceding assistant call', async () => {
-  for (const [cached, resultId] of [[false, 'call-1'], [false, 'different-call'], [true, 'call-1'], [true, 'different-call']] as const) {
-    const f = fixture()
-    if (cached) {
-      await f.run()
-    } else {
-      f.stored.set(`request-template-v1:${JSON.stringify([f.id, 'main'])}`, { version: 1, system: 'system' })
+test('tool continuations must match the preceding assistant call after either provider', async () => {
+  for (const [mode, resultId] of [['full', 'call-1'], ['full', 'different-call'], ['subagent', 'call-1'], ['subagent', 'different-call']] as const) {
+    const f = fixture(mode)
+    await f.run()
+    if (mode === 'subagent') {
+      await f.finish(f.id)
+      f.preferences.mode = 'full'
     }
-    const sentBefore = f.sent.length
     const reply = { role: 'assistant', content: [{ type: 'tool_use', id: 'call-1', name: 'Read', input: {} }] }
     const first = { role: 'user', content: 'hello' }
     f.engine.session.messages = (async () => [first, reply]) as unknown as typeof f.engine.session.messages
@@ -597,7 +580,7 @@ test('cached and restored tool continuations must match the preceding assistant 
         expect(bodyOf(f.sent.at(-1)).messages).toEqual([first, reply, ...delta])
       } else {
         expect(result.deny).toContain('tool results do not match')
-        expect(f.sent).toHaveLength(sentBefore)
+        expect(f.sent).toHaveLength(1)
       }
     })
   }
@@ -606,125 +589,91 @@ test('cached and restored tool continuations must match the preceding assistant 
 test('a new chat cannot start a continuation with another chat’s system and tools', async () => {
   const f = fixture()
   await f.run()
-  await flushTemplates()
   f.setSessionId('other-chat')
   f.stored.set('preferences:other-chat', { version: 1, value: f.preferences })
   await f.step('other-turn', 'claude-native', async model => {
-    expect((await f.continueWith(model)).deny).toContain('template is unavailable')
+    expect((await f.continueWith(model)).deny).toContain('Start a new conversation.')
   })
   expect(f.sent).toHaveLength(1)
 })
 
 test('tool search updates the forwarded and cached tool definitions during continuation', async () => {
-  for (const reloaded of [false, true]) {
-    const f = fixture()
-    const system = [{ type: 'text', text: 'original system' }]
-    const tools = [{ name: 'ToolSearch', input_schema: { type: 'object' } }]
-    const loaded = [...tools, { name: 'WebSearch', input_schema: { type: 'object', properties: { query: { type: 'string' } } }, defer_loading: true }]
-    const reply = { role: 'assistant', content: [{ type: 'tool_use', id: 'search-1', name: 'ToolSearch', input: { query: 'select:WebSearch' } }] }
-    const delta = [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'search-1', content: [{ type: 'tool_reference', tool_name: 'WebSearch' }] }] }]
-    const key = `request-template-v1:${JSON.stringify([f.id, 'main'])}`
-    if (reloaded) f.stored.set(key, { version: 1, system, tools })
-    else await f.step(f.id, 'claude-original', async model => {
-      await f.send(model, { system: [{ type: 'text', text: 'x-anthropic-billing-header: test' }, ...system], tools, messages: [{ role: 'user', content: 'search' }] })
-    })
-    const transcript = [{ role: 'user', content: 'search' }, reply, ...delta]
-    f.engine.session.messages = (async () => transcript) as unknown as typeof f.engine.session.messages
-    await f.step(f.id, 'claude-original', async model => {
-      expect(await f.send(model, { thread: { type: 'continue' }, tools: loaded, messages: delta })).toBe(ok)
-    }, undefined, 1)
-    const sent = bodyOf(f.sent.at(-1))
-    expect(f.sent.at(-1)?.url).toBe('http://127.0.0.1:11434/v1/messages')
-    expect(sent.tools).toEqual(loaded)
-    expect(sent.messages.at(-1)).toEqual(delta[0])
-    await flushTemplates()
-    expect(f.savedTemplate()?.tools).toEqual(loaded)
+  const f = fixture()
+  const system = [{ type: 'text', text: 'original system' }]
+  const tools = [{ name: 'ToolSearch', input_schema: { type: 'object' } }]
+  const loaded = [...tools, { name: 'WebSearch', input_schema: { type: 'object', properties: { query: { type: 'string' } } }, defer_loading: true }]
+  const reply = { role: 'assistant', content: [{ type: 'tool_use', id: 'search-1', name: 'ToolSearch', input: { query: 'select:WebSearch' } }] }
+  const delta = [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'search-1', content: [{ type: 'tool_reference', tool_name: 'WebSearch' }] }] }]
+  await f.step(f.id, 'claude-original', async model => {
+    await f.send(model, { system: [{ type: 'text', text: 'x-anthropic-billing-header: test' }, ...system], tools, messages: [{ role: 'user', content: 'search' }] })
+  })
+  const transcript = [{ role: 'user', content: 'search' }, reply, ...delta]
+  f.engine.session.messages = (async () => transcript) as unknown as typeof f.engine.session.messages
+  await f.step(f.id, 'claude-original', async model => {
+    expect(await f.send(model, { thread: { type: 'continue' }, tools: loaded, messages: delta })).toBe(ok)
+  }, undefined, 1)
+  const sent = bodyOf(f.sent.at(-1))
+  expect(f.sent.at(-1)?.url).toBe('http://127.0.0.1:11434/v1/messages')
+  expect(sent.tools).toEqual(loaded)
+  expect(sent.messages.at(-1)).toEqual(delta[0])
 
-    transcript.push({ role: 'assistant', content: 'WebSearch is available.' })
-    await f.step(f.id, 'claude-original', async model => {
-      expect(await f.continueWith(model)).toBe(ok)
-    }, undefined, 2)
-    expect(f.sent).toHaveLength(reloaded ? 2 : 3)
-    expect(bodyOf(f.sent.at(-1)).tools).toEqual(loaded)
-  }
+  transcript.push({ role: 'assistant', content: 'WebSearch is available.' })
+  await f.step(f.id, 'claude-original', async model => {
+    expect(await f.continueWith(model)).toBe(ok)
+  }, undefined, 2)
+  expect(f.sent).toHaveLength(3)
+  expect(bodyOf(f.sent.at(-1)).tools).toEqual(loaded)
 })
 
-test('native full requests seed only system and tools for a later Ollama run', async () => {
+test('switching from Claude to Ollama keeps the tools and reads messages from the current transcript', async () => {
   const f = fixture('subagent')
-  await f.step(f.id, 'claude-original', async model => {
-    const request = f.request(model)
-    const body = bodyOf(request)
-    body.thread = { type: 'create' }
-    await executionFetch(f.engine, { ...request, init: { ...request.init, body: JSON.stringify(body) } }, f.transport)
-  })
-  await flushTemplates()
-  const saved = f.savedTemplate() as Record<string, unknown>
-  expect(Object.keys(saved).sort()).toEqual(['key', 'system', 'tools', 'version'])
-  expect([...f.stored.keys()].some(key => key.startsWith('request-template-v1:'))).toBe(false)
-  expect(saved.messages).toBe(undefined)
-  expect(saved.headers).toBe(undefined)
-  f.stored.set(`preferences:${f.id}`, { version: 1, value: { ...f.preferences, mode: 'full' } })
-  await f.step(`${f.id}-full`, 'claude-original', async model => {
+  await f.run()
+  await f.finish(f.id)
+  f.preferences.mode = 'full'
+  const transcript = [{ role: 'user', content: 'current branch' }, { role: 'assistant', content: 'answer' }]
+  f.engine.session.messages = (async () => transcript) as unknown as typeof f.engine.session.messages
+  await f.step(`${f.id}-full`, 'claude-native', async model => {
     expect(await f.continueWith(model)).toBe(ok)
   })
   expect(f.sent[1]?.url).toBe('http://127.0.0.1:11434/v1/messages')
+  expect(bodyOf(f.sent[1]).tools).toEqual(bodyOf(f.sent[0]).tools)
+  expect(bodyOf(f.sent[1]).messages).toEqual([...transcript, { role: 'user', content: 'next' }])
 })
 
-test('malformed or unavailable template storage stops without inventing history', async () => {
-  for (const broken of ['malformed', 'unavailable']) {
-    const f = fixture()
-    const key = `request-template-v1:${JSON.stringify([f.id, 'main'])}`
-    f.stored.set(key, { version: 1, system: [], tools: [], messages: [{ role: 'user', content: 'must not load' }] })
-    if (broken === 'unavailable') {
-      const get = f.store.get
-      f.store.get = async key => { if (key.startsWith('request-template-v1:')) throw new Error('storage unavailable'); return get(key) }
-    }
-    await f.step(f.id, 'claude-original', async model => {
-      await f.continueWith(model)
-    })
-    expect(f.sent).toHaveLength(0)
-  }
-})
-
-test('reload cache accepts realistic Desktop templates and bounds their UTF-8 bytes', async () => {
-  for (const entry of [{ text: 's'.repeat(161_875), expectedHost: 'http://127.0.0.1:11434/v1/messages' }, { text: '€'.repeat(90_000), expectedHost: undefined }]) {
-    const f = fixture()
-    f.stored.set(`request-template-v1:${JSON.stringify([f.id, 'main'])}`, { version: 1, system: [{ type: 'text', text: entry.text }], tools: [] })
-    await f.step(f.id, 'claude-original', async model => {
-      await f.continueWith(model)
-    })
-    expect(f.sent).toHaveLength(entry.expectedHost ? 1 : 0)
-    expect(f.sent[0]?.url).toBe(entry.expectedHost)
-  }
-})
-
-test('templates are kept in slot files, out of the store, and an unchanged one is written once', async () => {
-  const f = fixture()
-  for (const index of [0, 1, 2]) {
-    await f.run(f.id, undefined, index)
+test('chat and worker requests never write to files or the plugin store in any mode', async () => {
+  for (const mode of ['full', 'subagent', 'off'] as const) {
+    const f = fixture(mode === 'off' ? 'full' : mode)
+    f.preferences.enabled = mode !== 'off'
+    const agent = `${f.id}-worker`
+    await f.run()
+    await f.run(agent, agent)
+    await f.finish(agent, agent)
     await f.finish(f.id)
+    forgetChat(f.id)
+    expect(f.sent).toHaveLength(2)
+    expect(f.writes).toEqual([])
   }
-  await flushTemplates()
-  expect(f.writes).toEqual(['/plugin-data/request-templates/0.json'])
-  expect(f.savedTemplate()?.tools).toEqual([{ type: 'custom', name: 'Read', input_schema: {} }])
-  expect([...f.stored.keys()].filter(key => key.startsWith('request-template'))).toEqual(['request-template-index-v1'])
 })
 
-test('templates from the store move to slot files and still restore a reloaded chat', async () => {
+test('a resumed chat ignores old disk data and waits for a full request before routing', async () => {
   const f = fixture()
-  const system = [{ type: 'text', text: 'original system' }]
-  const tools = [{ type: 'custom', name: 'Read', input_schema: {} }]
-  const legacy = `request-template-v1:${JSON.stringify([f.id, 'main'])}`
-  f.stored.set(legacy, { version: 1, system, tools })
-  f.stored.set('request-template-v1:["broken","main"]', { version: 1, system, messages: [] })
-  await moveLegacyTemplates(f.engine)
-  expect([...f.stored.keys()].some(key => key.startsWith('request-template-v1:'))).toBe(false)
-  expect(f.savedTemplate()).toEqual({ version: 1, system, tools, key: JSON.stringify([f.id, 'main']) })
-  await f.step(f.id, 'claude-original', async model => {
-    expect(await f.continueWith(model)).toBe(ok)
+  await f.run()
+  await f.finish(f.id)
+  forgetChat(f.id)
+  const key = JSON.stringify([f.id, 'main'])
+  f.stored.set(`request-template-v1:${key}`, { version: 1, system: 'stale' })
+  await f.step(`${f.id}-partial`, 'claude-native', async model => {
+    expect((await f.continueWith(model)).deny).toContain('Start a new conversation.')
   })
   expect(f.sent).toHaveLength(1)
-  expect(bodyOf(f.sent[0]).system).toEqual(system)
+  await f.step(`${f.id}-fresh`, 'claude-native', async model => {
+    expect(await f.send(model, { thread: { type: 'create' }, system: 'fresh', tools: [], messages: [{ role: 'user', content: 'new' }] })).toBe(ok)
+  })
+  await f.step(`${f.id}-fresh`, 'claude-native', async model => {
+    expect(await f.continueWith(model)).toBe(ok)
+  }, undefined, 1)
+  expect(bodyOf(f.sent.at(-1)).system).toBe('fresh')
+  expect(f.writes).toEqual([])
 })
 
 test('ending a chat retires uncompleted main turns but keeps an active worker pinned', async () => {
@@ -742,121 +691,24 @@ test('ending a chat retires uncompleted main turns but keeps an active worker pi
   forgetChat(f.id)
 })
 
-test('a late response cannot repopulate history after session end', async () => {
-  const f = fixture()
-  const late = Object.assign(async () => { forgetChat(f.id); return ok },
-    { signal: f.controller.signal, origin: { plugin: 'engine', tier: 'core' } }) as unknown as FetchNext
-  await f.step(f.id, 'claude-native', async model => { await executionFetch(f.engine, f.request(model), late) })
-  await flushTemplates()
-  expect(f.savedTemplate()).toBeUndefined()
-  await f.step(`${f.id}-resume`, 'claude-native', async model => {
-    const result = await f.continueWith(model)
-    expect(result.deny).toContain('template is unavailable')
-  })
-  expect(f.sent).toHaveLength(0)
-})
-
-test('resume never uses older tools when the new template cannot be saved', async () => {
-  for (const failure of ['too large', 'write refused', 'legacy']) {
+test('a late response cannot repopulate history after a chat or worker ends', async () => {
+  for (const worker of [false, true]) {
     const f = fixture()
-    const key = JSON.stringify([f.id, 'main'])
-    if (failure === 'legacy') {
-      f.stored.set(`request-template-v1:${key}`, { version: 1, system: 'old', tools: [] })
-    } else {
-      await f.run()
-      await flushTemplates()
-      expect(f.savedTemplate()).toBeDefined()
-    }
-    if (failure === 'write refused') f.engine.fs.write = async () => { throw new Error('Read only') }
-    await f.step(`${f.id}-change`, 'claude-native', async model => {
-      expect(await f.send(model, {
-        thread: { type: 'create' }, tools: [{ name: 'NewTool', input_schema: {} }],
-        system: failure === 'write refused' ? 'new' : '€'.repeat(90_000), messages: [{ role: 'user', content: 'go' }],
-      })).toBe(ok)
-    })
-    forgetChat(f.id)
-    const count = f.sent.length
+    const agent = worker ? `${f.id}-worker` : undefined
+    const late = Object.assign(async () => {
+      if (agent) await f.finish(f.id, agent)
+      else forgetChat(f.id)
+      return ok
+    }, { signal: f.controller.signal, origin: { plugin: 'engine', tier: 'core' } }) as unknown as FetchNext
+    await f.step(f.id, 'claude-native', async model => {
+      await executionFetch(f.engine, f.request(model, agent), late)
+    }, agent)
     await f.step(`${f.id}-resume`, 'claude-native', async model => {
-      const result = await f.continueWith(model)
-      expect(result.deny).toContain('template is unavailable')
-    })
-    expect(f.sent).toHaveLength(count)
-    expect(f.savedTemplate()).toBeUndefined()
-    expect(f.stored.has(`request-template-v1:${key}`)).toBe(false)
+      const result = await f.continueWith(model, undefined, agent)
+      expect(result.deny).toContain(worker ? 'Rerun this subagent.' : 'Start a new conversation.')
+    }, agent)
+    expect(f.sent).toHaveLength(0)
   }
-})
-
-test('an identical request restores its template after another process takes the slot', async () => {
-  const f = fixture()
-  const save = async (turn: string) => {
-    await f.run(turn)
-    await flushTemplates()
-  }
-  await save(f.id)
-  const original = f.savedTemplate()
-  expect(original).toBeDefined()
-  const key = JSON.stringify(['other', 'main'])
-  f.stored.set('request-template-index-v1', [{ key, slot: 0 }])
-  const path = '/plugin-data/request-templates/0.json'
-  const other = JSON.stringify({ key, version: 1, system: 'other' })
-  f.files.set(path, other)
-  await save(`${f.id}-next`)
-  expect(f.savedTemplate()).toEqual(original)
-  expect(f.files.get(path)).toBe(other)
-})
-
-test('a template slot must match both the chat and its saved contents', async () => {
-  const f = fixture()
-  await f.run()
-  await flushTemplates()
-  const saved = f.savedTemplate()!
-  expect(saved.tools).toBeDefined()
-  const key = JSON.stringify([f.id, 'main'])
-  const path = f.writes[0]!
-  f.files.set(path, JSON.stringify({ ...saved, key: JSON.stringify(['other', 'main']) }))
-  expect(await loadTemplate(f.engine, key)).toBeUndefined()
-  f.files.set(path, JSON.stringify({ ...saved, tools: [] }))
-  expect(await loadTemplate(f.engine, key)).toBeUndefined()
-})
-
-test('overlapping workers cannot evict the main template needed after a reload', async () => {
-  const f = fixture()
-  await f.run()
-  await f.finish(f.id)
-  const workers = Array.from({ length: 12 }, (_, n) => `${f.id}-worker-${n}`)
-  await Promise.all(workers.map(id => f.run(id, id)))
-  await flushTemplates()
-  expect(f.files.size).toBe(8)
-  await Promise.all(workers.map(id => f.finish(id, id)))
-  await flushTemplates()
-  forgetChat(f.id)
-  await f.step(`${f.id}-resume`, 'claude-native', async model => {
-    expect(await f.continueWith(model)).toBe(ok)
-  })
-  expect(bodyOf(f.sent.at(-1)).tools).toEqual(bodyOf(f.sent[0]).tools)
-})
-
-test('templates reuse eight slots and replace the least recently saved chat', async () => {
-  const f = fixture()
-  for (let chat = 0; chat < 9; chat++) {
-    f.setSessionId(`${f.id}-chat-${chat}`)
-    f.stored.set(`preferences:${f.id}-chat-${chat}`, { version: 1, value: f.preferences })
-    await f.run(`${f.id}-turn-${chat}`)
-  }
-  await flushTemplates()
-  const index = f.stored.get('request-template-index-v1') as { key: string; slot: number }[]
-  expect(index).toHaveLength(8)
-  expect(index.some(entry => entry.key === JSON.stringify([`${f.id}-chat-0`, 'main']))).toBe(false)
-  expect(index.at(-1)).toMatchObject({ key: JSON.stringify([`${f.id}-chat-8`, 'main']), slot: 0 })
-  expect(new Set(index.map(entry => entry.slot)).size).toBe(8)
-  expect(f.files.size).toBe(8)
-  const worker = `${f.id}-worker`
-  await f.step(worker, 'claude-original', async model => {
-    expect(await executionFetch(f.engine, f.request(model, worker), f.transport)).toBe(ok)
-  }, worker)
-  await flushTemplates()
-  expect(f.stored.get('request-template-index-v1')).toEqual(index)
-  expect(f.writes).toHaveLength(9)
 })
 
 test('threaded tool results and new user input both survive normalized transcript reconstruction', async () => {
