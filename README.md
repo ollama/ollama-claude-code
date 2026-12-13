@@ -18,7 +18,9 @@ New installs start in **Subagents** mode. Claude runs the conversation and **Ink
 2. Use the mode selector above the prompt to choose **Full** for Ollama in the conversation and subagents, or **Subagents** to keep Claude in the conversation.
 3. To use the same Ollama model in either mode, choose it in settings or run `/ollama model MODEL`. An explicit choice stays selected when you switch modes, even if you picked the suggested model. Select **Off** whenever you want Claude for both roles.
 
-The mod applies your Ollama model and effort when it sends a request to Ollama. Claude Code keeps the model selected for the chat or subagent and uses that selection for its own usage reports and context window. Use `/ollama model` to choose the Ollama model. Claude's `/model` picker controls Claude's native selection only. Changing it leaves Ollama routing unchanged. The Ollama bar shows the conversation model when Ollama is enabled. In **Subagents**, it can read Claude's initial effort from the current Desktop chat's saved selection before the first request. With **Off** selected, Claude's own status line shows the model and effort.
+Use `/ollama model` to choose the Ollama model. Claude's `/model` picker controls its native selection, which Claude Code uses for usage reports and the context window. Changing it leaves Ollama routing unchanged.
+
+In **Full**, the Ollama bar shows the conversation model and its effort when available. In **Subagents**, the bar shows the native Claude model. Claude Code displays its own effort.
 
 | Mode | Conversation | Subagents |
 |---|---|---|

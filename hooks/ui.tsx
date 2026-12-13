@@ -4,7 +4,6 @@ import { chevronSvg } from './icons'
 import { pickerMenu } from './menu'
 import type { Menu } from './menu'
 import { displayName, modelChoices, modelLabel } from './catalog'
-import { desktopEffort } from './native-effort'
 
 export type UIState = ViewState
 
@@ -120,8 +119,7 @@ export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>
   const summary = preferences.enabled ? displayName(native && modelId === 'default' ? '' : modelId) : ''
   const notice = state.notice || (preferences.enabled || state.settingsOpen ? state.connectionIssue : undefined)
   const warning = state.routingWarning
-  const mainEffort = !native ? currentEffort : isDesktop && modelId && modelId !== 'default'
-    ? await desktopEffort($, modelId).catch(() => undefined) : undefined
+  const mainEffort = native ? undefined : currentEffort
   const summaryEffort = mainEffort === 'on' || mainEffort === 'off'
     ? `Thinking ${mainEffort}` : mainEffort ? effortLabels[mainEffort] : undefined
   return (
