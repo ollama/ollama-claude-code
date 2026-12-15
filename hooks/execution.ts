@@ -65,7 +65,7 @@ async function fail($: EngineInterface, run: Run, phase: string, reason: string,
   if (phase === 'connection' && run.connection) invalidateStaleConnection(run.connection.base, false)
   try {
     const diagnostic = responseDiagnostic(response, run.connection?.key)
-    $.ui.log(`Ollama failure: ${JSON.stringify({ model, phase, ...(status ? { status } : {}), reason: detail, ...diagnostic })}`, { to: 'debug' })
+    $.ui.log(`Ollama failure: ${JSON.stringify(diagnostic)}`, { to: 'debug' })
   } catch { /* Diagnostics cannot change delivery. */ }
   // The transcript belongs to the chat that launched the run, even if the
   // user has since changed models or a newer turn owns the status bar.

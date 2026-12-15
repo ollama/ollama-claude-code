@@ -1210,15 +1210,11 @@ test('Ollama failures retain response bodies only in debug logs, with safe notic
     const debug = f.logs.filter(log => log.to === 'debug')
     expect(debug).toHaveLength(1)
     const diagnostic = JSON.parse(debug[0]!.text.replace('Ollama failure: ', ''))
-    expect(diagnostic.model).toBe('ollama-model')
-    expect(diagnostic.phase).toBe(phase === 'restriction' ? 'request' : phase === 'transport' ? 'connection' : phase)
-    if (phase === 'preparation' || phase === 'response') expect(diagnostic.status).toBe(429)
-    expect(diagnostic.responseBody).toBe(phase === 'preparation' ? '{"error":"model lookup rate limit"}'
-      : phase === 'response' ? '{"error":"inference rate limit"}' : undefined)
+    expect(diagnostic).toEqual({ requestId: null, responseBody: phase === 'preparation' ? '{"error":"model lookup rate limit"}'
+      : phase === 'response' ? '{"error":"inference rate limit"}' : null })
     const visible = f.logs.filter(log => log.to === 'transcript')
     expect(visible).toHaveLength(1)
     expect(visible[0]!.text).toContain('Ollama request failed (ollama-model')
-    expect(visible[0]!.text).toContain(diagnostic.reason)
     expect(visible[0]!.text).not.toContain('model lookup rate limit')
     expect(visible[0]!.text).not.toContain('inference rate limit')
     expect(f.logs.some(log => /secret|private.example|native-key|native-secret/.test(log.text))).toBe(false)
@@ -1255,7 +1251,8 @@ test('a native streaming HTTP error logs the missing body without replaying the 
   const f = fixture()
   const next = Object.assign(async (e: FetchInput) => {
     f.sent.push(e)
-    return { value: { ...ok.value, ok: false, status: 502, text: '', isStreaming: true as const } }
+    return { value: { ...ok.value, ok: false, status: 502, text: '', isStreaming: true as const,
+      headers: { 'X-Request-ID': 'ollama-request-123', 'Retry-After': '30' } } }
   }, { signal: f.controller.signal, origin: { plugin: 'engine', tier: 'core' } }) as unknown as FetchNext
   await f.step(f.id, 'claude-native', async model => {
     const result = await executionFetch(f.engine, f.request(model), next)
@@ -1265,7 +1262,7 @@ test('a native streaming HTTP error logs the missing body without replaying the 
   expect(f.sent).toHaveLength(1)
   const debug = f.logs.filter(log => log.to === 'debug')
   expect(debug).toHaveLength(1)
-  expect(JSON.parse(debug[0]!.text.replace('Ollama failure: ', ''))).toMatchObject({ status: 502, responseBodyUnavailable: 'host-owned stream' })
+  expect(JSON.parse(debug[0]!.text.replace('Ollama failure: ', ''))).toEqual({ requestId: 'ollama-request-123', responseBody: null })
 })
 
 test('failed diagnostic formatting or logging cannot change the HTTP denial or trigger a fallback', async () => {
