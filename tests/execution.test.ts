@@ -141,15 +141,18 @@ test('a thinking-only Ollama response counts its reported output once in both to
 
 test('interrupted responses do not count as completed requests and missing usage never becomes a zero-token total', async () => {
   const f = fixture('full', true)
+  const transport = Object.assign(async () => ({ value: { ...ok.value, headers: { 'X-Request-ID': 'interrupted-request' }, text: '', isStreaming: true as const } }),
+    { signal: f.controller.signal, origin: { plugin: 'engine', tier: 'core' } }) as unknown as FetchNext
   const error = new Error('Interrupted stream')
   let caught: unknown
   try {
     await f.step(f.id, 'claude-native', async model => {
-      await executionFetch(f.engine, f.request(model), f.transport)
+      await executionFetch(f.engine, f.request(model), transport)
       throw error
     })
   } catch (failure) { caught = failure }
   expect(caught).toBe(error)
+  expect(JSON.parse(f.logs.find(log => log.to === 'debug')!.text.replace('Ollama failure: ', ''))).toEqual({ requestId: 'interrupted-request', responseBody: null })
   expect((await readActivity(f.engine)).ollama).toBeUndefined()
   await f.step(`${f.id}-missing`, 'claude-native', async model => { await executionFetch(f.engine, f.request(model), f.transport) })
   expect((await readActivity(f.engine)).ollama).toEqual({ requests: 1, inputTokens: undefined, outputTokens: undefined })
@@ -1312,15 +1315,19 @@ test('a disconnected subagent stops at the saved address while the native main c
 })
 
 test('completion-only errors surface for Ollama while cancellation and native turns stay quiet', async () => {
-  for (const [mode, reason] of [['full', 'error'], ['full', 'aborted'], ['subagent', 'error']] as const) {
+  for (const [mode, reason] of [['full', 'error'], ['full', 'aborted'], ['subagent', 'error']] as const) for (const newStep of [false, true]) {
     const f = fixture(mode)
-    await f.step(f.id, 'claude-native', async () => {})
+    const transport = Object.assign(async () => ({ value: { ...ok.value, headers: { 'x-request-id': 'completed-request' } } }),
+      { signal: f.controller.signal, origin: { plugin: 'engine', tier: 'core' } }) as unknown as FetchNext
+    await f.step(f.id, 'claude-native', async model => { await executionFetch(f.engine, f.request(model), transport) })
+    if (newStep) await f.step(f.id, 'claude-native', async () => {}, undefined, 1)
     await executionComplete(f.engine, { turnId: f.id, answer: '', durationMs: 1, isAborted: reason === 'aborted', reason },
       (async () => ({})) as unknown as Parameters<Hook<'turn.complete'>>[2])
     const visible = f.logs.filter(log => log.to === 'transcript')
     if (mode === 'full' && reason === 'error') {
       expect(visible).toHaveLength(1)
       expect(visible[0]!.text).toContain('Claude Code reported an API error')
+      expect(JSON.parse(f.logs.find(log => log.to === 'debug')!.text.replace('Ollama failure: ', ''))).toEqual({ requestId: newStep ? null : 'completed-request', responseBody: null })
     } else expect(visible).toHaveLength(0)
   }
 })

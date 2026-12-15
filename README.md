@@ -54,9 +54,9 @@ Ask Claude to use subagents normally. The plugin applies your selection to nativ
 
 ### Debug Ollama request failures
 
-Run `claude --debug-file ./ollama-debug.log` and search for `Ollama failure:`. Each debug record contains only `requestId` from `X-Request-ID` and `responseBody`, with `null` for unavailable values. Bodies are capped at 4,096 characters and appear only in debug logs. The configured API key and common credential fields are redacted; review logs for other sensitive text before sharing.
+Run `claude --debug-file ./ollama-debug.log` and search for `Ollama failure:`. Each debug record contains only `requestId` from `X-Request-ID` and `responseBody`, with `null` for unavailable values. Bodies appear only in debug logs. Claude's default 10,000-character limit applies to each log entry, so oversized records are truncated. The configured API key and common credential fields are redacted; review logs for other sensitive text before sharing.
 
-Claude-owned streams expose no body text, so their `responseBody` is `null`; the request ID is still included when available. Capturing those bodies requires Claude HTTP-layer support or Ollama server logs.
+Claude-owned streams expose no body text, so their `responseBody` is `null`; the request ID is still included when available, including when a stream fails after its headers were accepted. Capturing those bodies requires Claude HTTP-layer support or Ollama server logs.
 
 ## Approve Ollama in managed settings
 

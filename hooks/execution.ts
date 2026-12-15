@@ -8,7 +8,7 @@ import { toOllamaBody, toolResultsMatch, wholeRequest, withoutUnsignedThinking, 
 import { captureWindow, releaseWindow } from './window'
 import { isOllamaModel } from './models'
 import { activityTime, recordOllamaUsage, startAgentActivity, startMainActivity, updateAgentActivity, updateMainActivity } from './activity'
-import { responseDiagnostic } from './diagnostics'
+import { redactResponseBody } from './diagnostics'
 
 type Body = Parameters<typeof toOllamaBody>[0]
 type HistoryEntry = { request: Body; replyUuid?: string }
@@ -25,6 +25,7 @@ type Run = {
   previousConnectionIssue?: string
   worker?: boolean
   accepted: boolean
+  requestId?: string
   lastRequest?: Body
   workflow?: boolean
   workerReply?: Parameters<typeof workerContinuation>[1]
@@ -64,8 +65,9 @@ async function fail($: EngineInterface, run: Run, phase: string, reason: string,
   const model = run.model.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 200)
   if (phase === 'connection' && run.connection) invalidateStaleConnection(run.connection.base, false)
   try {
-    const diagnostic = responseDiagnostic(response, run.connection?.key)
-    $.ui.log(`Ollama failure: ${JSON.stringify(diagnostic)}`, { to: 'debug' })
+    const requestId = response ? header(response.headers, 'x-request-id') || null : run.requestId ?? null
+    const responseBody = redactResponseBody(response, run.connection?.key)
+    $.ui.log(`Ollama failure: ${JSON.stringify({ requestId, responseBody })}`, { to: 'debug' })
   } catch { /* Diagnostics cannot change delivery. */ }
   // The transcript belongs to the chat that launched the run, even if the
   // user has since changed models or a newer turn owns the status bar.
@@ -265,6 +267,7 @@ export async function* executionStep($: Parameters<Hook<'turn.step'>>[0], e: Par
   const routed = Boolean(run.model)
   const model = run.model || e.model
   run.accepted = false
+  run.requestId = undefined
   inFlight.set(loop, run)
   const activityRun = run
   run.activityEffort = !routed && typeof e.effort === 'string' ? e.effort : undefined
@@ -544,6 +547,7 @@ async function compactionFetch($: Parameters<Hook<'http.fetch'>>[0], run: Run | 
 }
 
 async function sendToOllama($: Parameters<Hook<'http.fetch'>>[0], run: Run, connection: Connection, whole: Body, next: Parameters<Hook<'http.fetch'>>[2], accepted: () => void) {
+  run.requestId = undefined
   if (whole.tools?.some(tool => tool.allowed_domains?.length || tool.blocked_domains?.length)) {
     return fail($, run, 'request', 'Web search domain restrictions are not supported by this route.')
   }
@@ -569,6 +573,7 @@ async function sendToOllama($: Parameters<Hook<'http.fetch'>>[0], run: Run, conn
   // subsequent read failures or replay any output/tool effects.
   if (response.value?.ok) {
     run.accepted = true
+    run.requestId = header(response.value.headers, 'x-request-id') || undefined
     accepted()
     if (run.previousConnectionIssue && run.previousConnectionIssue === new OllamaConnectionError(connection.base).message) {
       const base = connection.base
