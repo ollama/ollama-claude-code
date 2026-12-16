@@ -1,4 +1,4 @@
-import type { EngineInterface, HttpInit } from 'claude-code'
+import type { EngineInterface, HttpInit, HttpResponse } from 'claude-code'
 import type { OllamaModel, Thinking } from '../types'
 import { connectionAddress, parseShow, shortName, toOllamaBody } from './route'
 import { CLOUD_CATALOG, cloudModels, isChatModel, isCloudModel, mergeModels } from './catalog'
@@ -7,7 +7,7 @@ export type Connection = Readonly<{ base: string; key: string }>
 const CONNECTION_KEY = 'connection-v1'
 
 export class OllamaRequestError extends Error {
-  constructor(message: string, readonly status?: number) { super(message) }
+  constructor(message: string, readonly response: HttpResponse) { super(message) }
 }
 
 export class OllamaConnectionError extends Error {
@@ -48,7 +48,7 @@ async function readModel($: EngineInterface, connection: Connection, name: strin
   const response = await $.http.fetch(`${connection.base}/api/show`, {
     method: 'POST', headers: headers(connection), body: JSON.stringify({ model }),
   }).catch(() => { throw new OllamaConnectionError(connection.base) })
-  if (!response.ok) throw new OllamaRequestError('Ollama could not load this model.', response.status)
+  if (!response.ok) throw new OllamaRequestError('Ollama could not load this model.', response)
   const shown = JSON.parse(response.text) as { capabilities?: string[]; remote_host?: string }
   if (!Array.isArray(shown.capabilities)) throw new Error('Ollama returned invalid model capabilities.')
   if (!isChatModel(shown.capabilities)) return undefined

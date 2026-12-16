@@ -1,4 +1,4 @@
-import type { EngineInterface, Hook } from 'claude-code'
+import type { EngineInterface, Hook, HttpResponse } from 'claude-code'
 import type { Thinking } from '../types'
 import { getPreferences, readView, updateView } from './runtime'
 import { getConnection, prepareRequest, OllamaConnectionError, OllamaRequestError } from './ollama'
@@ -8,6 +8,7 @@ import { toOllamaBody, toolResultsMatch, wholeRequest, withoutUnsignedThinking, 
 import { captureWindow, releaseWindow } from './window'
 import { isOllamaModel } from './models'
 import { activityTime, recordOllamaUsage, startAgentActivity, startMainActivity, updateAgentActivity, updateMainActivity } from './activity'
+import { redactResponseBody } from './diagnostics'
 
 type Body = Parameters<typeof toOllamaBody>[0]
 type HistoryEntry = { request: Body; replyUuid?: string }
@@ -24,6 +25,7 @@ type Run = {
   previousConnectionIssue?: string
   worker?: boolean
   accepted: boolean
+  requestId?: string
   lastRequest?: Body
   workflow?: boolean
   workerReply?: Parameters<typeof workerContinuation>[1]
@@ -46,7 +48,8 @@ const OUTSIDE_STEP = 'Claude Code requested an Ollama model outside an active in
 const CHOOSE_NATIVE = 'Choose a Claude model with /model for native requests.'
 const INVALID_CONNECTION = 'Could not read the Ollama connection settings. Check the address in Settings → Advanced.'
 
-async function fail($: EngineInterface, run: Run, phase: string, reason: string, status?: number) {
+async function fail($: EngineInterface, run: Run, phase: string, reason: string, response?: HttpResponse) {
+  const status = response?.status
   const firstFailure = !run.failed
   run.failed = true
   const detail = status === 429 ? 'Rate limit reached. Try again later or choose another model.'
@@ -61,7 +64,11 @@ async function fail($: EngineInterface, run: Run, phase: string, reason: string,
     : `Ollama ${phase} failed${status ? ` (HTTP ${status})` : ''}: ${detail} Change model with /model or Ollama settings, then start a new turn.`
   const model = run.model.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 200)
   if (phase === 'connection' && run.connection) invalidateStaleConnection(run.connection.base, false)
-  try { $.ui.log(`Ollama failure: ${JSON.stringify({ model, phase, ...(status ? { status } : {}), reason: detail })}`, { to: 'debug' }) } catch { /* Diagnostics cannot change delivery. */ }
+  try {
+    const requestId = response ? header(response.headers, 'x-request-id') || null : run.requestId ?? null
+    const responseBody = redactResponseBody(response, run.connection?.key)
+    $.ui.log(`Ollama failure: ${JSON.stringify({ requestId, responseBody })}`, { to: 'debug' })
+  } catch { /* Diagnostics cannot change delivery. */ }
   // The transcript belongs to the chat that launched the run, even if the
   // user has since changed models or a newer turn owns the status bar.
   if (firstFailure) {
@@ -260,6 +267,7 @@ export async function* executionStep($: Parameters<Hook<'turn.step'>>[0], e: Par
   const routed = Boolean(run.model)
   const model = run.model || e.model
   run.accepted = false
+  run.requestId = undefined
   inFlight.set(loop, run)
   const activityRun = run
   run.activityEffort = !routed && typeof e.effort === 'string' ? e.effort : undefined
@@ -539,6 +547,7 @@ async function compactionFetch($: Parameters<Hook<'http.fetch'>>[0], run: Run | 
 }
 
 async function sendToOllama($: Parameters<Hook<'http.fetch'>>[0], run: Run, connection: Connection, whole: Body, next: Parameters<Hook<'http.fetch'>>[2], accepted: () => void) {
+  run.requestId = undefined
   if (whole.tools?.some(tool => tool.allowed_domains?.length || tool.blocked_domains?.length)) {
     return fail($, run, 'request', 'Web search domain restrictions are not supported by this route.')
   }
@@ -547,7 +556,8 @@ async function sendToOllama($: Parameters<Hook<'http.fetch'>>[0], run: Run, conn
   catch (error) {
     if (next.signal.aborted) return { deny: 'Request cancelled.' }
     if (error instanceof OllamaConnectionError) return fail($, run, 'connection', error.message)
-    return fail($, run, 'preparation', 'The model capabilities or request could not be prepared. Check the selected model.', error instanceof OllamaRequestError ? error.status : undefined)
+    return fail($, run, 'preparation', 'The model capabilities or request could not be prepared. Check the selected model.',
+      error instanceof OllamaRequestError ? error.response : undefined)
   }
   if (next.signal.aborted) return { deny: 'Request cancelled.' }
   let response: Awaited<ReturnType<typeof next>>
@@ -563,6 +573,7 @@ async function sendToOllama($: Parameters<Hook<'http.fetch'>>[0], run: Run, conn
   // subsequent read failures or replay any output/tool effects.
   if (response.value?.ok) {
     run.accepted = true
+    run.requestId = header(response.value.headers, 'x-request-id') || undefined
     accepted()
     if (run.previousConnectionIssue && run.previousConnectionIssue === new OllamaConnectionError(connection.base).message) {
       const base = connection.base
@@ -580,5 +591,5 @@ async function sendToOllama($: Parameters<Hook<'http.fetch'>>[0], run: Run, conn
     run.failure = response.deny ?? 'The host stopped this request. Start a new turn.'
     return response
   }
-  return fail($, run, 'response', 'Ollama rejected the request.', response.value.status)
+  return fail($, run, 'response', 'Ollama rejected the request.', response.value)
 }
