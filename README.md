@@ -30,26 +30,6 @@ The bar counts active subagents once Ollama accepts their first request. It show
 | **Subagents** | Claude | Selected Ollama model |
 | **Off** | Claude | Claude |
 
-New chats inherit your last saved model, mode, and effort. These choices survive plugin reloads in memory. After a restart, chats with saved settings restore them. If a resumed chat has no saved settings, choose a mode before continuing. That keeps changes to new-chat defaults from sending an existing conversation to a different provider.
-
-An in-app branch inherits the current chat’s settings. When you run `claude --resume ID --fork-session`, the plugin receives no parent chat ID, so the fork starts with Ollama **Off**. Choose a mode in the fork to save it for later.
-
-**Full** checks the selected model at startup. **Subagents** waits until you start a subagent or open Ollama settings. **Off** makes no Ollama requests at startup.
-
-Use `/ollama model` to browse local and cloud models. In Claude Desktop, opening Ollama settings refreshes the **Model** dropdown. If the list exceeds 64 options, choose **Search all models…** at the bottom of the dropdown. In the terminal, opening the searchable picker refreshes the list. If Ollama is offline, the bar shows the error and keeps your selection. Run `/ollama model` again to retry.
-
-Choosing a model in the picker or with `/ollama model MODEL` checks it with Ollama, even when routing is **Off**. If the model is missing, unreachable, or lacks tool support, your chat and new-chat defaults keep their previous settings.
-
-When you switch to a text-only model, the mod replaces earlier images and images from tools with text markers in the outgoing request. The originals stay in the chat. To send a new image, choose a model with vision support.
-
-The mod keeps system prompts, tool definitions, and conversation history in memory only. Claude Code manages its own transcripts. In **Off** and **Subagents**, Claude continues its own conversations across plugin reloads. When switching back from Ollama, the mod uses the current chat to start a new Claude thread. If Claude Code omits the system prompt or tools after a reload, retry the message in the same chat.
-
-A running subagent can resume when its tool results match its own transcript and its model and Ollama address are unchanged. If the mod cannot reconstruct the request, it stops before forwarding it to either provider. Rerun the affected subagent.
-
-The settings panel shows the Ollama model and its supported effort options. The mode selector stays in the Ollama bar while settings are open. Select the X to close the panel. Request errors appear in the conversation. The bar shows settings and connection issues.
-
-Open **Advanced** for context length and the Ollama address. Context length defaults to **Auto**. It follows Ollama's running allocation, the model's configured context length or the cloud model's reported limit. When Ollama hasn't reported a size, the mod leaves the host limit alone. Choose a smaller limit under **Advanced** to cap the current model at this address. Select **Auto** to clear the override.
-
 ### Commands
 
 Enter these in an interactive Claude Code session with the mod loaded.
@@ -73,9 +53,7 @@ Claude-owned streams expose no body text, so their `responseBody` is `null`; the
 
 ## Approve Ollama in managed settings
 
-The bar shows **Claude answered instead of Ollama** when a chat or subagent expected to use Ollama gets an answer without a matching Ollama request. The warning clears after a successful Ollama turn.
-
-One possible cause is Claude Code's organization guard (`cc-plugin-sec-default`). When the guard is active, only [organization-managed mods](https://code.claude.com/docs/en/plugins/mods/admin#install-your-organizations-mods-and-set-the-order) can route model requests. For a small Enterprise pilot, an administrator can copy the existing policy into a [group configuration](https://code.claude.com/docs/en/server-managed-settings#give-groups-different-settings) and enable Ollama for that group alone.
+When Claude Code's organization guard (`cc-plugin-sec-default`) is active, only [organization-managed mods](https://code.claude.com/docs/en/plugins/mods/admin#install-your-organizations-mods-and-set-the-order) can route model requests. For a small Enterprise pilot, an administrator can copy the existing policy into a [group configuration](https://code.claude.com/docs/en/server-managed-settings#give-groups-different-settings) and enable Ollama for that group alone.
 
 Ask an administrator to merge these entries into Claude Code's managed settings, keeping existing plugins and their order. This declares the Ollama marketplace, enables `ollama@ollama`, and loads it after user mods.
 
