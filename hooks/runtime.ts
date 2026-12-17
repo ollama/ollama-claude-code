@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
-import { DEFAULT_PREFERENCES, inheritPreferences, loadPreferences, loadSavedPreferences, type SavedPreferences } from './settings'
-import type { Preferences, ViewState } from '../types'
+import { DEFAULT_PREFERENCES, inheritedPreferences, inheritPreferences, loadPreferences, loadSavedPreferences } from './settings'
+import type { Preferences, SavedPreferences, ViewState } from '../types'
 
 const view = atom({ plugin: 'ollama', key: 'view' } as const, {
   owner: '',
@@ -44,9 +44,16 @@ export async function prepareBranch($: EngineInterface, sessionId: string, once 
   return () => { if (parent === source) parent = undefined }
 }
 
-export async function startFork($: EngineInterface, sessionId: string): Promise<void> {
+export const CHOOSE_MODE = 'Choose a mode to resume this chat with /ollama off, /ollama subagent or /ollama full.'
+
+export async function startExistingChat($: EngineInterface, sessionId: string, resume: boolean): Promise<void> {
   if (!parent) inheritPreferences(await preferenceOwner($, sessionId))
   invalidatePreferences()
+  if (resume) {
+    // The host supplies no previous provider. Never apply another chat's defaults to this transcript.
+    await getPreferences($)
+    await updateView($, state => ({ ...state, needsMode: !!inheritedPreferences() }))
+  }
 }
 
 async function readPreferences($: EngineInterface, sessionId: string): Promise<Preferences> {
@@ -55,7 +62,8 @@ async function readPreferences($: EngineInterface, sessionId: string): Promise<P
     inheritPreferences(owner, parent.value)
     if (parent.once) parent = undefined
   }
-  return loadPreferences($, owner, sessionId)
+  const previous = !latest ? await read($, view).catch(() => undefined) : undefined
+  return loadPreferences($, owner, sessionId, previous?.owner === sessionId ? previous.seed : undefined)
 }
 
 // Redraws reuse the most recent durable read. Prompts and new runs
@@ -99,7 +107,7 @@ function forSession(current: ViewState, owner: string): ViewState {
   // Adopt an older activation's view once. A different chat always starts
   // compact, without an editor or notice left open by the previous chat.
   return { ...current, owner, ...(current.owner === undefined ? {} : {
-    settingsOpen: false, openMenu: null, notice: '', modelWindow: undefined, routingWarning: undefined, workers: undefined,
+    settingsOpen: false, openMenu: null, notice: '', modelWindow: undefined, routingWarning: undefined, workers: undefined, seed: undefined, needsMode: undefined,
   }) }
 }
 

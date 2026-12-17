@@ -1,6 +1,6 @@
 import type { EngineInterface, Hook, HttpResponse } from 'claude-code'
 import type { OllamaModel, Thinking, WorkerRoute } from '../types'
-import { atEndpoint, getPreferences, readView, updateView } from './runtime'
+import { atEndpoint, CHOOSE_MODE, getPreferences, readView, updateView } from './runtime'
 import { getConnection, prepareRequest, OllamaConnectionError, OllamaRequestError } from './ollama'
 import type { Connection } from './ollama'
 import { matchingReply, toOllamaBody, toolResultsMatch, withoutUnsignedThinking } from './route'
@@ -169,6 +169,7 @@ async function snapshot($: EngineInterface, stepModel: string, worker: boolean, 
   const sessionId = await $.session.id()
   const preferences = await getPreferences($).catch(() => undefined)
   const view = await readView($).catch(() => undefined)
+  if (view?.needsMode) return { sessionId, stepModel, worker, model: '', failure: CHOOSE_MODE }
   // A /clear during the store read must not pair one chat's settings with
   // another chat's history. Keep a failed run so http.fetch can deny the
   // request explicitly even when the host continues after a hook error.

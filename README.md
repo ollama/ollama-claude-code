@@ -30,7 +30,7 @@ The bar counts active subagents once Ollama accepts their first request. It show
 | **Subagents** | Claude | Selected Ollama model |
 | **Off** | Claude | Claude |
 
-New chats inherit your last saved model, mode, and effort. The mod keeps those choices in memory until you change a setting in that chat. When you resume, chats with saved settings restore them. Chats without saved settings use the current defaults.
+New chats inherit your last saved model, mode, and effort. These choices survive plugin reloads in memory. After a restart, chats with saved settings restore them. If a resumed chat has no saved settings, choose a mode before continuing. That keeps changes to new-chat defaults from sending an existing conversation to a different provider.
 
 An in-app branch inherits the current chat’s settings. When you run `claude --resume ID --fork-session`, the plugin receives no parent chat ID, so the fork starts with Ollama **Off**. Choose a mode in the fork to save it for later.
 

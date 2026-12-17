@@ -153,8 +153,9 @@ export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>
           {preferences.enabled && summaryEffort ? <Text key="summary-effort" dimColor wrap="truncate-end">{summaryEffort}</Text> : null}
           {subagents ? <Text key="summary-subagents" dimColor wrap="truncate-end">{subagents}</Text> : null}
         </Box>
-        {picker({ key: 'compact-mode', label: '', value: preferences.enabled ? preferences.mode : 'never',
-          options: modeOptions, onSelect: value => actions.setMode(value as Mode | 'never') })}
+        {picker({ key: 'compact-mode', label: '', value: state.needsMode ? '' : preferences.enabled ? preferences.mode : 'never',
+          options: state.needsMode ? [{ value: '', label: 'Choose mode' }, ...modeOptions] : modeOptions,
+          onSelect: async value => { if (value) await actions.setMode(value as Mode | 'never') } })}
         {isDesktop ? (
           <Box key="settings-control" flexDirection="row" alignItems="center" columnGap={0} flexShrink={0}>
             <Box width={settingsButtonColumns} flexShrink={0} alignItems="center" justifyContent="center">

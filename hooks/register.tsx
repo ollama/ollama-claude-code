@@ -1,11 +1,11 @@
 import type { EngineInterface, Register } from 'claude-code'
-import { forgetInheritedPreferences, loadPreferences, savePreferences } from './settings'
+import { forgetInheritedPreferences, inheritedPreferences, loadPreferences, savePreferences } from './settings'
 import type { OllamaModel, Preferences, ViewState } from '../types'
 import { getConnection, OllamaConnectionError, saveConnection } from './ollama'
 import { cachedModels, loadModels } from './discovery'
 import {
-  atEndpoint, getPreferences, invalidatePreferences, notice, prepareBranch,
-  preferenceOwner, preferenceRevision, preferencesForRender, readView, startFork, updateView,
+  atEndpoint, CHOOSE_MODE, getPreferences, invalidatePreferences, notice, prepareBranch,
+  preferenceOwner, preferenceRevision, preferencesForRender, readView, startExistingChat, updateView,
 } from './runtime'
 import { modeLabels, renderUI } from './ui'
 import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, forgetChat, recordResponse } from './execution'
@@ -43,11 +43,12 @@ async function refresh($: EngineInterface, reason: 'session' | 'picker' | 'endpo
   refreshedSession = owner
   try {
     const preferences = await getPreferences($)
+    const seed = inheritedPreferences()
     const connection = await getConnection($)
     if (version !== refreshVersion || await $.session.id() !== owner) return
     await updateView($, current => {
       const state = { ...atEndpoint(current, connection.base),
-        ...(revision === preferenceRevision ? { preferences } : {}),
+        ...(revision === preferenceRevision ? { preferences, seed } : {}),
         ...(reason === 'session' ? { models: [], connectionIssue: undefined, modelWindow: undefined } : {}) }
       if (reason === 'picker') {
         const cached = cachedModels(connection.base)
@@ -85,6 +86,7 @@ async function openSettings($: EngineInterface, view: 'desktop' | 'settings' | '
 async function persist($: EngineInterface, patch: Partial<Preferences>, owner?: string): Promise<Preferences> {
   const sessionId = owner ?? await $.session.id()
   if (owner !== undefined && sessionId !== await $.session.id()) return getPreferences($)
+  if (!('enabled' in patch) && (await readView($)).needsMode) throw new Error(CHOOSE_MODE)
   const selection = patch.model ? ++selectionVersion : undefined
   const connection = patch.model ? await getConnection($) : undefined
   const prepared = connection && patch.model ? await lookupWindow($, connection, patch.model) : undefined
@@ -97,7 +99,8 @@ async function persist($: EngineInterface, patch: Partial<Preferences>, owner?: 
     const preferences = await savePreferences($, savedOwner, patch)
     if (await $.session.id() === sessionId) {
       const routingChanged = 'enabled' in patch || 'model' in patch || 'mode' in patch
-      await updateView($, current => ({ ...current, preferences, notice: '', routingWarning: routingChanged ? undefined : current.routingWarning }))
+      await updateView($, current => ({ ...current, preferences, seed: undefined, needsMode: undefined, notice: '',
+        routingWarning: routingChanged ? undefined : current.routingWarning }))
       if (routingChanged) {
         const inspect = preferences.enabled && preferences.mode === 'subagent' && !prepared && (await readView($)).settingsOpen
         void refreshConfiguredWindow($, { owner: sessionId, preferences, connection, prepared, inspect }).catch(() => undefined)
@@ -160,6 +163,7 @@ const isLaunched = async ($: EngineInterface) => launched ??= await usesOllamaLa
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     if (await isLaunched($)) return next(e)
+    await $.command.register({ name: 'ollama', description: 'Configure Ollama for this chat', argumentHint: '[model [MODEL] | full | subagent | off]', immediate: true })
     await resetWindows($, true).catch(() => undefined)
     // Discard obsolete caches without reading or migrating their contents.
     for (const key of await $.store.keys().catch(() => [])) {
@@ -169,7 +173,6 @@ export const register: Register = on => {
       }
     }
     const started = await next(e)
-    await $.command.register({ name: 'ollama', description: 'Configure Ollama for this chat', argumentHint: '[model [MODEL] | full | subagent | off]', immediate: true })
     await refresh($).catch(() => undefined)
     return started
   })
@@ -178,8 +181,8 @@ export const register: Register = on => {
   // replacement session that has no native session.start or command callback.
   on('classic.SessionStart', async ($, e, next) => {
     if (await isLaunched($)) return next(e)
-    if (e.source === 'fork') {
-      await startFork($, e.session_id)
+    if (e.source === 'fork' || e.source === 'resume') {
+      await startExistingChat($, e.session_id, e.source === 'resume')
       refreshedSession = ''
     }
     const result = await next(e)
@@ -250,6 +253,7 @@ export const register: Register = on => {
     if (owner !== refreshedSession) await refresh($).catch(() => undefined)
     else if (userMessage) await getPreferences($).catch(() => undefined)
     const view = userMessage ? await readView($).catch(() => undefined) : undefined
+    if (view?.needsMode) return { drop: CHOOSE_MODE }
     const result = await next(e)
     if (result.drop === undefined && userMessage) {
       if (view?.owner === owner && view.openMenu?.key === 'compact-mode') {

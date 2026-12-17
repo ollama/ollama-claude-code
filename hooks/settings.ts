@@ -1,10 +1,9 @@
 import type { EngineInterface } from 'claude-code'
-import type { Mode, Thinking, Preferences } from '../types'
+import type { Mode, Thinking, Preferences, SavedPreferences } from '../types'
 
 const modeDefaults: Record<Mode, string> = { subagent: 'inkling-2-small:cloud', full: 'kimi-k3.1-pro:cloud' }
 
 // A null model follows the mode. A string is the user's choice, even when it matches a preset.
-export type SavedPreferences = Omit<Preferences, 'model'> & { model: string | null }
 const initial: SavedPreferences = { enabled: true, mode: 'subagent', model: null }
 
 function effectivePreferences(saved: SavedPreferences): Preferences {
@@ -118,6 +117,10 @@ async function readDefaults($: EngineInterface): Promise<SavedPreferences> {
 // the defaults. Preserve a null model so the first mode change still follows it.
 let inherited: { id: string; value?: SavedPreferences; knownEmpty?: boolean } | undefined
 
+export function inheritedPreferences(): SavedPreferences | undefined {
+  return inherited?.knownEmpty ? inherited.value : undefined
+}
+
 export function forgetInheritedPreferences(): void {
   inherited = undefined
 }
@@ -149,7 +152,10 @@ export async function loadSavedPreferences($: EngineInterface, sessionId: string
   }
 }
 
-export async function loadPreferences($: EngineInterface, sessionId: string, sourceId?: string): Promise<Preferences> {
+export async function loadPreferences($: EngineInterface, sessionId: string, sourceId?: string, seed?: SavedPreferences): Promise<Preferences> {
+  // Only a fresh activation needs the host's in-memory copy. An explicit
+  // fork or a durable chat record still takes precedence.
+  if (!inherited && seed) inheritPreferences(sessionId, seed)
   return effectivePreferences(await loadSavedPreferences($, sessionId, sourceId))
 }
 

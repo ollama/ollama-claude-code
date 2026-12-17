@@ -98,11 +98,26 @@ test('a new chat keeps its defaults in memory until a user edits its settings', 
   expect(f.reads.length).toBeLessThanOrEqual(4)
   expect(f.reads.some(key => key.startsWith('preferences:untouched:'))).toBe(false)
   expect(f.state().preferences).toEqual(defaults)
+  expect(f.state().seed).toEqual(defaults)
   expect(f.writes).toEqual([])
   await $.command.run({ command: 'ollama', args: 'subagent', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
   expect(f.state().preferences).toEqual({ ...defaults, enabled: true, mode: 'subagent' })
   expect(f.values.get('preferences:untouched')).toEqual({ version: 2, value: defaults })
+  expect(f.state().seed).toBeUndefined()
   await ui.unmount()
+})
+
+test('a reload keeps the unedited chat Off when another chat changed the defaults to Full', async ($, on) => {
+  const seed = { enabled: false, mode: 'subagent' as const, model: null }
+  const f = setup(on, { ...initial, owner: 'ui-test', seed })
+  f.values.delete('preferences:ui-test')
+  f.values.set('preference-defaults-v1', { version: 2, value: initial.preferences })
+  on('classic.SessionStart', () => ({}))
+  await $.classic.SessionStart({ source: 'startup', session_id: 'ui-test' })
+  expect(f.state().preferences).toMatchObject({ enabled: false, mode: 'subagent' })
+  expect(f.writes).toEqual([])
+  await $.command.run({ command: 'ollama', args: 'full', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
+  expect(f.state().preferences.model).toBe('kimi-k3.1-pro:cloud')
 })
 
 test('Ollama commands leave the native model selection alone', async ($, on) => {

@@ -10,6 +10,8 @@ export type Preferences = {
   subagentEffort?: Thinking
 }
 
+export type SavedPreferences = Omit<Preferences, 'model'> & { model: string | null }
+
 export type OllamaModel = {
   name: string
   isCloud: boolean
@@ -29,6 +31,8 @@ export type WorkerRoute = { agentId: string; turnId: string; model: string; endp
 export type ViewState = {
   owner?: string
   preferences: Preferences
+  seed?: SavedPreferences
+  needsMode?: boolean
   models: OllamaModel[]
   connectionIssue?: string
   routingWarning?: { turnId: string; model: string; worker: boolean }
