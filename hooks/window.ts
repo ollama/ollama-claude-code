@@ -1,10 +1,11 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
-import type { ModelWindow, OllamaModel, Preferences } from '../types'
+import type { ModelWindow, OllamaModel, ChatPreferences } from '../types'
 import { getConnection, OllamaConnectionError, OllamaRequestError, runningContext, showModel } from './ollama'
 import type { Connection } from './ollama'
 import { cachedModels } from './discovery'
-import { getPreferences, updateView } from './runtime'
+import { route } from './settings'
+import { getChat, updateView } from './runtime'
 import { isCloudModel, mergeModels } from './catalog'
 
 type Owner = { previous?: string; written?: string }
@@ -148,7 +149,7 @@ export async function releaseWindow($: EngineInterface, run: object): Promise<vo
 
 type WindowOptions = {
   owner?: string
-  preferences?: Preferences
+  preferences?: ChatPreferences
   connection?: Connection
   inspect?: boolean
   prepared?: WindowLookup
@@ -157,22 +158,21 @@ type WindowOptions = {
 export async function refreshConfiguredWindow($: EngineInterface, options: WindowOptions = {}): Promise<ModelWindow | undefined> {
   const version = ++revision
   const owner = options.owner ?? await $.session.id()
-  const preferences = options.preferences ?? await getPreferences($)
+  const { main, model } = route(options.preferences ?? (await getChat($)).preferences)
   if (version !== revision || owner !== await $.session.id()) return
-  const full = preferences.enabled && preferences.mode === 'full'
-  if (!full && configured) {
+  if (!main && configured) {
     configured = undefined
     await sync($)
   }
   const { prepared } = options
-  if (!full && !options.inspect && !prepared) return
+  if (!main && !options.inspect && !prepared) return
   const connection = options.connection ?? await getConnection($)
-  if (prepared && (prepared.window.endpoint !== connection.base || prepared.window.model !== preferences.model)) return
-  const { window, info } = prepared ?? await lookupWindow($, connection, preferences.model)
+  if (prepared && (prepared.window.endpoint !== connection.base || prepared.window.model !== model)) return
+  const { window, info } = prepared ?? await lookupWindow($, connection, model)
   if (version !== revision || owner !== await $.session.id()) return window
   const live = info instanceof Error ? undefined : info
   const failure = info instanceof OllamaConnectionError ? info : undefined
-  if (full) configured = window
+  if (main) configured = window
   try {
     await updateView($, current => {
       if (current.owner !== owner || current.endpoint !== connection.base || version !== revision) return current
@@ -188,7 +188,7 @@ export async function refreshConfiguredWindow($: EngineInterface, options: Windo
       return { ...state, models, connectionIssue: undefined }
     })
   } finally {
-    if (full) await sync($)
+    if (main) await sync($)
   }
   return window
 }
@@ -199,13 +199,6 @@ export async function resetWindows($: EngineInterface, recover = false): Promise
   configured = undefined
   active.clear()
   await queue
-  if (recover && !owns) {
-    const record = await read($, ownerState)
-    if (record?.written && record.written === await $.env.get('CLAUDE_CODE_MAX_CONTEXT_TOKENS')) {
-      previous = record.previous
-      written = record.written
-      owns = true
-    }
-  }
+  if (recover && !owns) initialized = false
   await sync($)
 }

@@ -26,7 +26,8 @@ function setup(on: On, initialState = initial, entrypoint?: string) {
   on('session.id', () => ({ value: sessionId }))
   on('session.surfaces', () => ({ value: entrypoint === 'claude-desktop' ? ['desktop'] : ['terminal'] }))
   on('command.register', (_, e) => ({ value: { command: e.name } }))
-  on('env.get', (_, e) => ({ value: e.name === 'CLAUDE_CODE_ENTRYPOINT' ? entrypoint : undefined }))
+  const env: Record<string, string | undefined> = { CLAUDE_CODE_ENTRYPOINT: entrypoint }
+  on('env.get', (_, e) => ({ value: env[e.name] }))
   on('state.get', async (_, e, next) => {
     const result = await next(e)
     return e.key === 'view' ? { value: { value: { shape: 'view-v2', value: state }, version: result.value?.version ?? 0 } } : result
@@ -48,7 +49,7 @@ function setup(on: On, initialState = initial, entrypoint?: string) {
     return { value: undefined }
   })
   return {
-    writes, reads, values, clock,
+    writes, reads, values, clock, env,
     http: (handler: Hook<'http.fetch'>) => { fetch = handler },
     session: (id: string) => { sessionId = id },
     connection: (read: () => Promise<unknown>) => { connectionRead = read },
@@ -99,18 +100,16 @@ test('a new chat keeps its defaults in memory until a user edits its settings', 
   expect(f.reads.length).toBeLessThanOrEqual(4)
   expect(f.reads.some(key => key.startsWith('preferences:untouched:'))).toBe(false)
   expect(f.state().preferences).toEqual(defaults)
-  expect(f.state().seed).toEqual(defaults)
   expect(f.writes).toEqual([])
   await $.command.run({ command: 'ollama', args: 'subagent', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
   expect(f.state().preferences).toEqual({ ...defaults, enabled: true, mode: 'subagent' })
   expect(f.values.get('preferences:untouched')).toEqual({ version: 2, value: defaults })
-  expect(f.state().seed).toBeUndefined()
   await ui.unmount()
 })
 
 test('a reload keeps the unedited chat Off when another chat changed the defaults to Full', async ($, on) => {
   const seed = { enabled: false, mode: 'subagent' as const, model: null }
-  const f = setup(on, { ...initial, owner: 'ui-test', seed })
+  const f = setup(on, { ...initial, owner: 'ui-test', preferences: seed })
   f.values.delete('preferences:ui-test')
   f.values.set('preference-defaults-v1', { version: 2, value: initial.preferences })
   on('classic.SessionStart', () => ({}))
@@ -118,7 +117,10 @@ test('a reload keeps the unedited chat Off when another chat changed the default
   expect(f.state().preferences).toMatchObject({ enabled: false, mode: 'subagent' })
   expect(f.writes).toEqual([])
   await $.command.run({ command: 'ollama', args: 'full', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
-  expect(f.state().preferences.model).toBe('kimi-k3.1-pro:cloud')
+  const ui = await $.ui.mount({ plugin: 'ollama', surface: 'desktop', component: 'AbovePrompt', requestId: 'reload', props })
+  await ui.press({ key: 'settings' })
+  expect((await ui.find({ key: 'model' }))?.props.value).toBe('kimi-k3.1-pro:cloud')
+  await ui.unmount()
 })
 
 test('Ollama commands leave the native model selection alone', async ($, on) => {
@@ -568,9 +570,8 @@ test('saving an address replaces the old catalog and checks the selected model a
   await ui.unmount()
 })
 
-test('a standalone fork starts Off even with Full defaults and stays writable', async ($, on) => {
-  const f = setup(on)
-  f.session('orphan-fork')
+test('standalone forks and Desktop side chats start Off and accept prompts even with Full defaults', async ($, on) => {
+  const f = setup(on, initial, 'claude-desktop')
   f.values.set('preference-defaults-v1', { version: 2, value: initial.preferences })
   const requests: string[] = []
   f.http((_, e) => {
@@ -578,8 +579,18 @@ test('a standalone fork starts Off even with Full defaults and stays writable', 
     return { value: { status: 200, ok: true, headers: {}, text: '{"capabilities":["tools"]}' } }
   })
   on('classic.SessionStart', () => ({}))
-  await $.classic.SessionStart({ source: 'fork', session_id: 'orphan-fork' })
-  expect(f.state().preferences.enabled).toBe(false)
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  for (const id of ['orphan-fork', 'resume', 'side-chat']) {
+    f.env.CLAUDE_CODE_SIDE_CHAT = id === 'side-chat' ? '1' : undefined
+    f.session(id)
+    await $.classic.SessionStart({ source: id === 'orphan-fork' ? 'fork' : 'resume', session_id: id })
+    const ui = await $.ui.mount({ plugin: 'ollama', surface: 'desktop', component: 'AbovePrompt', requestId: id, props })
+    expect((await ui.find({ key: 'compact-mode' }))?.props.value).toBe(id === 'resume' ? '' : 'never')
+    await ui.unmount()
+    const result = await $.prompt.submit({ text: 'hello', wait: false, origin: { kind: 'composer' } })
+    if (id === 'resume') expect(result.drop).toContain('Choose a mode')
+    else expect(result.text).toBe('hello')
+  }
   expect(requests).toEqual([])
   expect(f.writes).toEqual([])
   await $.command.run({ command: 'ollama', args: 'full', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })

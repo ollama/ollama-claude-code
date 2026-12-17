@@ -1,5 +1,6 @@
 import type { EngineInterface, RenderElement, RenderInput } from 'claude-code'
 import type { Mode, ModelWindow, OpenMenu, Thinking, ViewState } from '../types'
+import type { route } from './settings'
 import { chevronSvg } from './icons'
 import { pickerMenu } from './menu'
 import type { Menu } from './menu'
@@ -64,11 +65,11 @@ function subagentLabel(models: string[], main: string) {
   return first === main ? count : `${count} · ${displayName(first)}`
 }
 
-export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>, state: ViewState, actions: UIActions) {
+export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>, state: ViewState & { route: ReturnType<typeof route> }, actions: UIActions) {
   const els = $.ui.resolve(e)
   const { Box, Button, Input, Select, Text } = els
   const { preferences } = state
-  const model = preferences.model
+  const { mode, model } = state.route
   const effort = preferences.mode === 'full' ? preferences.fullEffort : preferences.subagentEffort
   const selected = state.models.find(one => one.name === model)
   const window = state.modelWindow?.model === model && state.modelWindow.endpoint === state.endpoint ? state.modelWindow : undefined
@@ -116,7 +117,7 @@ export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>
     </Box>
   }
   const contextValue = String(window?.override ?? 'auto')
-  const native = preferences.mode === 'subagent'
+  const native = mode === 'subagent'
   const modelId = !preferences.enabled ? '' : native ? await $.session.model().catch(() => '') : model
   const summary = preferences.enabled ? displayName(native && modelId === 'default' ? '' : modelId) : ''
   const subagents = state.workers && subagentLabel(state.workers.map(worker => worker.model), native ? '' : modelId)
@@ -153,8 +154,8 @@ export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>
           {preferences.enabled && summaryEffort ? <Text key="summary-effort" dimColor wrap="truncate-end">{summaryEffort}</Text> : null}
           {subagents ? <Text key="summary-subagents" dimColor wrap="truncate-end">{subagents}</Text> : null}
         </Box>
-        {picker({ key: 'compact-mode', label: '', value: state.needsMode ? '' : preferences.enabled ? preferences.mode : 'never',
-          options: state.needsMode ? [{ value: '', label: 'Choose mode' }, ...modeOptions] : modeOptions,
+        {picker({ key: 'compact-mode', label: '', value: mode === 'choose' ? '' : mode === 'off' ? 'never' : mode,
+          options: mode === 'choose' ? [{ value: '', label: 'Choose mode' }, ...modeOptions] : modeOptions,
           onSelect: async value => { if (value) await actions.setMode(value as Mode | 'never') } })}
         {isDesktop ? (
           <Box key="settings-control" flexDirection="row" alignItems="center" columnGap={0} flexShrink={0}>

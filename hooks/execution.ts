@@ -1,6 +1,7 @@
 import type { EngineInterface, Hook, HttpResponse } from 'claude-code'
 import type { OllamaModel, Thinking, WorkerRoute } from '../types'
-import { atEndpoint, CHOOSE_MODE, getPreferences, readView, updateView } from './runtime'
+import { route } from './settings'
+import { atEndpoint, CHOOSE_MODE, getChat, readView, updateView } from './runtime'
 import { getConnection, prepareRequest, OllamaConnectionError, OllamaRequestError } from './ollama'
 import type { Connection } from './ollama'
 import { matchingReply, toOllamaBody, toolResultsMatch, withoutUnsignedThinking } from './route'
@@ -149,33 +150,29 @@ async function continuesRememberedReply($: EngineInterface, entry: HistoryEntry)
 
 async function snapshot($: EngineInterface, stepModel: string, worker: boolean, agentId?: string): Promise<Run> {
   const sessionId = await $.session.id()
-  const preferences = await getPreferences($).catch(() => undefined)
-  const view = await readView($).catch(() => undefined)
-  if (view?.needsMode) return { sessionId, stepModel, worker, model: '', failure: CHOOSE_MODE }
-  // A /clear during the store read must not pair one chat's settings with
-  // another chat's history. Keep a failed run so http.fetch can deny the
-  // request explicitly even when the host continues after a hook error.
-  if (!preferences || sessionId !== await $.session.id()) {
+  const view = await getChat($).catch(() => undefined)
+  if (view?.owner !== sessionId) {
     return { sessionId, stepModel, worker, model: '',
       failure: 'Could not confirm the Ollama settings for this chat. Check the settings and retry.' }
   }
-  const enabled = preferences.enabled && (worker || preferences.mode === 'full')
-  const model = enabled ? preferences.model : ''
-  const effort = worker ? preferences.subagentEffort : preferences.fullEffort
+  const { mode, main, worker: workerModel } = view.route
+  if (mode === 'choose') return { sessionId, stepModel, worker, model: '', failure: CHOOSE_MODE }
+  const model = worker ? workerModel : main
+  const effort = worker ? view.preferences.subagentEffort : view.preferences.fullEffort
   if (!noticeRevisions.has(sessionId)) noticeRevisions.set(sessionId, ++noticeSequence)
   const run: Run = {
     sessionId, stepModel, model, effort, worker,
-    ollamaThread: view?.ollamaThread,
-    previousWorker: agentId && view?.owner === sessionId ? view.workers?.find(w => w.agentId === agentId) : undefined,
-    previousConnectionIssue: view?.connectionIssue,
-    previousWarningTurn: view?.routingWarning?.turnId, noticeRevision: noticeRevisions.get(sessionId),
+    ollamaThread: view.ollamaThread,
+    previousWorker: agentId ? view.workers?.find(w => w.agentId === agentId) : undefined,
+    previousConnectionIssue: view.connectionIssue,
+    previousWarningTurn: view.routingWarning?.turnId, noticeRevision: noticeRevisions.get(sessionId),
   }
   if (model) {
     try {
       const connection = await getConnection($)
       if (sessionId !== await $.session.id()) throw new Error('Chat changed while capturing the connection.')
       run.connection = connection
-      if (view?.endpoint && view.endpoint !== connection.base) {
+      if (view.endpoint && view.endpoint !== connection.base) {
         await updateView($, state => state.owner === sessionId && state.endpoint === view.endpoint
           ? atEndpoint(state, connection.base) : state)
       }
@@ -308,10 +305,10 @@ async function updateRoutingWarning($: EngineInterface, run: Run, current: () =>
   const { turnId, model, routing, previousWarningTurn } = run
   if (!model || !turnId || run.failure || !routing || (routing === 'confirmed' && !previousWarningTurn)) return
   await updateView($, state => {
-    const { preferences } = state
+    const selected = route(state.preferences)
     if (!current() || state.owner !== run.sessionId || noticeRevisions.get(run.sessionId) !== run.noticeRevision ||
         (state.endpoint && state.endpoint !== run.connection?.base) ||
-        !preferences.enabled || preferences.model !== model || (!run.worker && preferences.mode !== 'full')) return state
+        (run.worker ? selected.worker : selected.main) !== model) return state
     // A successful turn can clear only the warning it saw when it started.
     if (routing === 'confirmed' && state.routingWarning?.turnId !== previousWarningTurn) return state
     const routingWarning = routing === 'missed' ? { turnId, model, worker: Boolean(run.worker) } : undefined

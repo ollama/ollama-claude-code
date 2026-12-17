@@ -1,16 +1,18 @@
 import type { EngineInterface } from 'claude-code'
-import type { Mode, Thinking, Preferences, SavedPreferences } from '../types'
+import type { ChatPreferences, Mode, Thinking, Preferences, SavedPreferences } from '../types'
 
 const modeDefaults: Record<Mode, string> = { subagent: 'inkling-2-small:cloud', full: 'kimi-k3.1-pro:cloud' }
 
 // A null model follows the mode. A string is the user's choice, even when it matches a preset.
-const initial: SavedPreferences = { enabled: true, mode: 'subagent', model: null }
+export const initial: SavedPreferences = { enabled: true, mode: 'subagent', model: null }
 
-function effectivePreferences(saved: SavedPreferences): Preferences {
-  return { ...saved, model: saved.model ?? modeDefaults[saved.mode] }
+// The UI, prompt checks and execution all interpret a chat the same way.
+// Off keeps the last model and effort available in settings.
+export function route(p: ChatPreferences) {
+  const mode = p.enabled === null ? 'choose' : p.enabled ? p.mode : 'off'
+  const model = p.model ?? modeDefaults[p.mode]
+  return { mode, model, main: mode === 'full' ? model : '', worker: p.enabled ? model : '' } as const
 }
-
-export const DEFAULT_PREFERENCES: Preferences = Object.freeze(effectivePreferences(initial))
 
 type StoredPreferences = SavedPreferences & { full?: string; subagent?: string }
 type PreferenceRecord = { version: 1 | 2; value: StoredPreferences }
@@ -104,7 +106,7 @@ async function readStored($: EngineInterface, sessionId: string, knownEmpty = fa
   return record && chatPreferences(record.value)
 }
 
-async function readDefaults($: EngineInterface): Promise<SavedPreferences> {
+export async function readDefaults($: EngineInterface): Promise<SavedPreferences> {
   try {
     const saved = await $.store.get(DEFAULTS_KEY)
     return saved === undefined ? { ...initial } : chatPreferences(preferenceRecord(saved).value)
@@ -113,53 +115,13 @@ async function readDefaults($: EngineInterface): Promise<SavedPreferences> {
   }
 }
 
-// Keep the active chat's starting choices stable if a different chat changes
-// the defaults. Preserve a null model so the first mode change still follows it.
-let inherited: { id: string; value?: SavedPreferences; knownEmpty?: boolean } | undefined
-
-export function inheritedPreferences(): SavedPreferences | undefined {
-  return inherited?.knownEmpty ? inherited.value : undefined
+export async function readPreferences($: EngineInterface, sessionId: string, knownEmpty = false) {
+  const release = await lock(key(sessionId))
+  try { return await readStored($, sessionId, knownEmpty) }
+  finally { release() }
 }
 
-export function forgetInheritedPreferences(): void {
-  inherited = undefined
-}
-
-// A standalone fork supplies no parent ID. Keep Ollama off in that case.
-// A choice already saved for the destination takes precedence on read.
-export function inheritPreferences(id: string, value: SavedPreferences = { ...initial, enabled: false }): void {
-  inherited = { id, value }
-}
-
-export async function loadSavedPreferences($: EngineInterface, sessionId: string, sourceId?: string): Promise<SavedPreferences> {
-  const chatKey = key(sessionId)
-  // An in-flight read from a previous chat must not replace the new chat's choices.
-  const parent = sourceId && inherited?.id === sourceId ? inherited.value : undefined
-  if (inherited?.id !== sessionId) inherited = { id: sessionId }
-  const chat = inherited
-  const release = await lock(`chat:${chatKey}`)
-  try {
-    const saved = await readStored($, sessionId, chat.knownEmpty)
-    chat.knownEmpty = !saved
-    if (saved) return saved
-    if (!chat.value) {
-      const source = sourceId && sourceId !== sessionId ? await readStored($, sourceId) : undefined
-      chat.value = source ?? parent ?? await readDefaults($)
-    }
-    return chat.value
-  } finally {
-    release()
-  }
-}
-
-export async function loadPreferences($: EngineInterface, sessionId: string, sourceId?: string, seed?: SavedPreferences): Promise<Preferences> {
-  // Only a fresh activation needs the host's in-memory copy. An explicit
-  // fork or a durable chat record still takes precedence.
-  if (!inherited && seed) inheritPreferences(sessionId, seed)
-  return effectivePreferences(await loadSavedPreferences($, sessionId, sourceId))
-}
-
-export async function savePreferences($: EngineInterface, sessionId: string, patch: Partial<Preferences>): Promise<Preferences> {
+export async function savePreferences($: EngineInterface, sessionId: string, patch: Partial<Preferences>, seed?: ChatPreferences): Promise<SavedPreferences> {
   if (!object(patch) || Object.keys(patch).length === 0 || Object.keys(patch).some(field => !fields.includes(field as keyof Preferences))) {
     throw new Error('Invalid chat preference changes.')
   }
@@ -167,15 +129,14 @@ export async function savePreferences($: EngineInterface, sessionId: string, pat
   const edits = fields.filter(field => Object.hasOwn(patch, field)).map(field => ({ field, value: patch[field] }))
   if (edits.some(({ field, value }) => !validField(field, value) || field === 'model' && typeof value === 'string' && !value.trim())) throw new Error('Invalid chat preference changes.')
   const chatKey = key(sessionId)
-  const chat = inherited?.id === sessionId ? inherited : undefined
   const releaseDefaults = await lock('defaults')
-  const releaseChat = await lock(`chat:${chatKey}`)
+  const releaseChat = await lock(chatKey)
   try {
     // Validate the default record before any write: damaged values are never
     // replaced, even when this existing chat does not need them for seeding.
     const defaults = await readDefaults($)
     if (!await readStored($, sessionId)) {
-      await $.store.set(chatKey, { version: 2, value: chat?.value ?? defaults })
+      await $.store.set(chatKey, { version: 2, value: seed ? { ...seed, enabled: seed.enabled ?? false } : defaults })
     }
     // Preserve unrelated field records, including edits from another process.
     // A patch is not a storage transaction: never roll back successful fields.
@@ -200,7 +161,7 @@ export async function savePreferences($: EngineInterface, sessionId: string, pat
     } catch {
       throw new Error('Saved this chat, but could not update defaults for new chats. Previous defaults are unchanged; try saving again.')
     }
-    return effectivePreferences(result)
+    return result
   } finally {
     releaseChat()
     releaseDefaults()

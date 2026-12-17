@@ -1,13 +1,14 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
-import { DEFAULT_PREFERENCES, inheritedPreferences, inheritPreferences, loadPreferences, loadSavedPreferences } from './settings'
-import type { Preferences, SavedPreferences, ViewState } from '../types'
+import { initial, readDefaults, readPreferences, route, savePreferences } from './settings'
+import type { ChatPreferences, Preferences, ViewState } from '../types'
 
-const view = atom({ plugin: 'ollama', key: 'view' } as const, {
+const empty: ViewState = {
   owner: '',
-  preferences: DEFAULT_PREFERENCES,
+  preferences: initial,
   models: [], endpoint: '', settingsOpen: false, openMenu: null, notice: '',
-} as ViewState, { shape: 'view-v2' })
+}
+const view = atom({ plugin: 'ollama', key: 'view' } as const, empty, { shape: 'view-v2' })
 
 function desktopOwner(value: unknown): value is string {
   return typeof value === 'string' && /^desktop:local_[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(value)
@@ -30,85 +31,87 @@ export async function preferenceOwner($: EngineInterface, sessionId: string, sav
   return owner
 }
 
-// Capture the parent while Desktop still exposes its host ID. A child can
-// render or start a turn inside the command, before next() returns.
-let parent: { id: string; value: SavedPreferences; once: boolean } | undefined
+export const CHOOSE_MODE = 'Choose a mode to resume this chat with /ollama off, /ollama subagent or /ollama full.'
 
-export async function prepareBranch($: EngineInterface, sessionId: string, once = false): Promise<() => void> {
-  // /clear also fires session.end. A command already captured its source.
-  if (once && parent?.id === sessionId) return () => {}
-  const owner = await preferenceOwner($, sessionId)
-  const value = await loadSavedPreferences($, owner, sessionId)
-  const source = { id: sessionId, value, once }
+// One selection for the active chat. The host mirrors it for redraws and
+// plugin reloads. Only explicit edits go to the durable store.
+function selection(preferences: ChatPreferences) {
+  return { preferences, route: route(preferences) }
+}
+
+type Chat = { id: string; source?: 'resume' | 'fork'; selected?: ReturnType<typeof selection>; stored?: boolean }
+let active: Chat | undefined
+let parent: { id: string; preferences: ChatPreferences; once: boolean } | undefined
+
+export async function prepareBranch($: EngineInterface, id: string, once = false) {
+  if (once && parent?.id === id) return () => {}
+  const { preferences } = await getChat($)
+  const source = { id, preferences, once }
   parent = source
   return () => { if (parent === source) parent = undefined }
 }
 
-export const CHOOSE_MODE = 'Choose a mode to resume this chat with /ollama off, /ollama subagent or /ollama full.'
-
-export async function startExistingChat($: EngineInterface, sessionId: string, resume: boolean): Promise<void> {
-  if (!parent) inheritPreferences(await preferenceOwner($, sessionId))
-  invalidatePreferences()
-  if (resume) {
-    // The host supplies no previous provider. Never apply another chat's defaults to this transcript.
-    await getPreferences($)
-    await updateView($, state => ({ ...state, needsMode: !!inheritedPreferences() }))
-  }
+export function endChat(id: string) {
+  if (active?.id === id) active = undefined
 }
 
-async function readPreferences($: EngineInterface, sessionId: string): Promise<Preferences> {
-  const owner = await preferenceOwner($, sessionId)
-  if (parent && parent.id !== sessionId) {
-    inheritPreferences(owner, parent.value)
+export async function getChat($: EngineInterface, source?: 'fork' | 'resume' | 'cached') {
+  const id = await $.session.id()
+  if (source === 'fork' || source === 'resume') active = { id, source }
+  else if (active?.id !== id) active = { id }
+  const chat = active
+  // A hot reload can leave the previous build's unsaved choice in the host.
+  const previous: ViewState & { seed?: ChatPreferences; needsMode?: boolean } = await read($, view).catch(() => empty)
+  const state = forSession(previous, id)
+  if (source === 'cached' && chat.selected) return { ...state, owner: id, ...chat.selected }
+
+  const owner = await preferenceOwner($, id)
+  const knownEmpty = chat.stored === false
+  const saved = await readPreferences($, owner, knownEmpty) ??
+    (owner !== id ? await readPreferences($, id, knownEmpty) : undefined)
+  chat.stored = !!saved
+  let preferences = saved ?? chat.selected?.preferences
+  if (parent && parent.id !== id) {
+    if (chat.source !== 'resume') preferences ??= parent.preferences
     if (parent.once) parent = undefined
   }
-  const previous = !latest ? await read($, view).catch(() => undefined) : undefined
-  return loadPreferences($, owner, sessionId, previous?.owner === sessionId ? previous.seed : undefined)
-}
-
-// Redraws reuse the most recent durable read. Prompts and new runs
-// always read the store, including changes made by another Claude process.
-let latest: { owner: string; preferences: Preferences } | undefined
-export let preferenceRevision = 0
-
-export function invalidatePreferences(): void {
-  preferenceRevision++
-  latest = undefined
-}
-
-export async function getPreferences($: EngineInterface): Promise<Preferences> {
-  const owner = await $.session.id()
-  const revision = preferenceRevision
-  const preferences = await readPreferences($, owner)
-  if (owner === await $.session.id() && revision === preferenceRevision) {
-    const previous = latest
-    if (previous?.owner === owner && JSON.stringify(previous.preferences) === JSON.stringify(preferences)) return preferences
-    latest = { owner, preferences }
-    if (previous?.owner === owner) {
-      await updateView($, state => state.owner === owner && latest?.preferences === preferences
-        ? { ...state, preferences } : state).catch(() => undefined)
-    }
+  if (!preferences) {
+    // Desktop starts a side chat by resuming a copy. Treat it as a fork,
+    // even when only the native startup hook runs.
+    if (chat.source === 'fork' || await $.env.get('CLAUDE_CODE_SIDE_CHAT') === '1') preferences = { ...initial, enabled: false }
+    else if (chat.source === 'resume' || previous.owner === id && previous.needsMode) preferences = { ...initial, enabled: null }
+    else preferences = previous.owner === id ? previous.seed ?? previous.preferences : await readDefaults($)
   }
-  return preferences
+  if (active !== chat || id !== await $.session.id()) throw new Error('Chat changed while reading settings.')
+  if (preferences !== chat.selected?.preferences) chat.selected = selection(preferences)
+  // The host forbids reactive writes during a render.
+  if (source !== 'cached' && (previous.owner !== id || JSON.stringify(previous.preferences) !== JSON.stringify(preferences))) {
+    await updateView($, current => active === chat && current.owner === id ? { ...current, preferences } : current).catch(() => undefined)
+  }
+  return { ...state, owner: id, ...chat.selected }
 }
 
-export async function preferencesForRender($: EngineInterface, owner: string): Promise<Preferences> {
-  const before = latest
-  if (before?.owner === owner) return before.preferences
-  // A render may precede session.start. It cannot publish reactive state.
-  const revision = preferenceRevision
-  const preferences = await readPreferences($, owner)
-  if (revision === preferenceRevision && latest === before) latest = { owner, preferences }
-  return latest?.owner === owner ? latest.preferences : preferences
+export async function saveChat($: EngineInterface, id: string, patch: Partial<Preferences>, seed: ChatPreferences) {
+  const owner = await preferenceOwner($, id, true)
+  try {
+    const preferences = await savePreferences($, owner, patch, seed)
+    const selected = selection(preferences)
+    if (id === await $.session.id()) {
+      active = { id, selected, stored: true }
+      await updateView($, state => state.owner !== id ? state : { ...state, preferences, notice: '',
+        routingWarning: 'enabled' in patch || patch.model ? undefined : state.routingWarning })
+    }
+    return selected
+  } catch (error) {
+    // A chat edit may have succeeded before publishing the default failed.
+    if (id === await $.session.id()) await getChat($).catch(() => undefined)
+    throw error
+  }
 }
 
 function forSession(current: ViewState, owner: string): ViewState {
   if (current.owner === owner) return current
-  // Adopt an older activation's view once. A different chat always starts
-  // compact, without an editor or notice left open by the previous chat.
-  return { ...current, owner, ...(current.owner === undefined ? {} : {
-    settingsOpen: false, openMenu: null, notice: '', modelWindow: undefined, routingWarning: undefined, ollamaThread: undefined, workers: undefined, seed: undefined, needsMode: undefined,
-  }) }
+  return current.owner === undefined ? { ...current, owner } : { ...empty, owner }
 }
 
 export async function readView($: EngineInterface): Promise<ViewState> {
