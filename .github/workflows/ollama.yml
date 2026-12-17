@@ -9,11 +9,30 @@ permissions:
   pull-requests: write
 
 jobs:
-  review:
+  access:
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.user.type == 'User' &&
       !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      allowed: ${{ steps.check.outputs.allowed }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          for user in "$AUTHOR" "$GITHUB_ACTOR"; do
+            permission=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$user/permission" --jq .permission)
+            [[ "$permission" == write || "$permission" == admin ]] || exit 0
+          done
+          echo "allowed=true" >> "$GITHUB_OUTPUT"
+
+  review:
+    needs: access
+    if: needs.access.outputs.allowed == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: ollama/ollama-action@8f57b0b7ec93e897507f05f016c188c762b25669 # v0.1.2
@@ -24,10 +43,8 @@ jobs:
             the intended model after switching modes or resuming a session.
 
   security:
-    if: >-
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.user.type == 'User' &&
-      !github.event.pull_request.draft
+    needs: access
+    if: needs.access.outputs.allowed == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: ollama/ollama-action@8f57b0b7ec93e897507f05f016c188c762b25669 # v0.1.2
