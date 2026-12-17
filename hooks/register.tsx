@@ -4,7 +4,7 @@ import type { OllamaModel, Preferences, ViewState } from '../types'
 import { getConnection, OllamaConnectionError, saveConnection } from './ollama'
 import { cachedModels, loadModels } from './discovery'
 import {
-  getPreferences, invalidatePreferences, notice, prepareBranch,
+  atEndpoint, getPreferences, invalidatePreferences, notice, prepareBranch,
   preferenceOwner, preferenceRevision, preferencesForRender, readView, startFork, updateView,
 } from './runtime'
 import { modeLabels, renderUI } from './ui'
@@ -46,11 +46,9 @@ async function refresh($: EngineInterface, reason: 'session' | 'picker' | 'endpo
     const connection = await getConnection($)
     if (version !== refreshVersion || await $.session.id() !== owner) return
     await updateView($, current => {
-      const changed = current.endpoint !== connection.base
-      const state = { ...current, endpoint: connection.base,
+      const state = { ...atEndpoint(current, connection.base),
         ...(revision === preferenceRevision ? { preferences } : {}),
-        ...(reason === 'session' || changed ? { models: [], connectionIssue: undefined, modelWindow: undefined } : {}),
-        ...(changed ? { notice: '', routingWarning: undefined } : {}) }
+        ...(reason === 'session' ? { models: [], connectionIssue: undefined, modelWindow: undefined } : {}) }
       if (reason === 'picker') {
         const cached = cachedModels(connection.base)
         if (cached.length) state.models = pickerRows(state, cached)
@@ -60,7 +58,8 @@ async function refresh($: EngineInterface, reason: 'session' | 'picker' | 'endpo
     if (reason !== 'session') {
       const { models, connectionIssue } = await loadModels($, connection)
       if (version !== refreshVersion || await $.session.id() !== owner) return
-      await updateView($, current => ({ ...current, models: pickerRows(current, models), connectionIssue, notice: savedAddress ? '' : current.notice }))
+      await updateView($, current => current.endpoint !== connection.base ? current :
+        { ...current, models: pickerRows(current, models), connectionIssue, notice: savedAddress ? '' : current.notice })
     }
     if (reason !== 'picker' && version === refreshVersion) {
       await refreshConfiguredWindow($, { owner, connection, inspect: savedAddress,

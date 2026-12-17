@@ -24,12 +24,15 @@ export type ModelWindow = { model?: string; endpoint?: string; maximum?: number;
 
 export type OpenMenu = { key: string; query?: string } | null
 
+export type WorkerRoute = { agentId: string; turnId: string; model: string; endpoint: string }
+
 export type ViewState = {
   owner?: string
   preferences: Preferences
   models: OllamaModel[]
   connectionIssue?: string
   routingWarning?: { turnId: string; model: string; worker: boolean }
+  workers?: WorkerRoute[]
   endpoint: string
   settingsOpen: boolean
   openMenu?: OpenMenu

@@ -1,16 +1,18 @@
 import type { EngineInterface, Hook, HttpResponse } from 'claude-code'
-import type { OllamaModel, Thinking } from '../types'
-import { getPreferences, readView, updateView } from './runtime'
+import type { OllamaModel, Thinking, WorkerRoute } from '../types'
+import { atEndpoint, getPreferences, readView, updateView } from './runtime'
 import { getConnection, prepareRequest, OllamaConnectionError, OllamaRequestError } from './ollama'
 import type { Connection } from './ollama'
-import { matchingReply, toOllamaBody, toolResultsMatch, wholeRequest, withoutUnsignedThinking } from './route'
+import { matchingReply, toOllamaBody, toolResultsMatch, withoutUnsignedThinking } from './route'
 import { captureWindow, releaseWindow } from './window'
 import { isOllamaModel } from './models'
 import { redactResponseBody } from './diagnostics'
 
+type Fetch = Parameters<Hook<'http.fetch'>>
 type Body = Parameters<typeof toOllamaBody>[0]
 type HistoryEntry = {
   request: Body
+  native?: boolean
   turnId?: string
   rows?: Parameters<typeof matchingReply>[0]
   replyUuid?: string
@@ -22,13 +24,13 @@ type Run = {
   effort?: Thinking
   stepModel: string
   resolvedModel?: string
-  failed: boolean
   failure?: string
   noticeRevision?: number
   previousNotice?: string
   previousConnectionIssue?: string
   worker?: boolean
-  accepted: boolean
+  previousWorker?: WorkerRoute
+  request?: 'pending' | 'accepted'
   requestId?: string
   routing?: 'confirmed' | 'missed'
   previousWarningTurn?: string
@@ -50,6 +52,22 @@ const MAIN = 'main'
 const OUTSIDE_STEP = 'Claude Code requested an Ollama model outside an active inference step.'
 const CHOOSE_NATIVE = 'Choose a Claude model with /model for native requests.'
 const INVALID_CONNECTION = 'Could not read the Ollama connection settings. Check the address in Settings → Advanced.'
+const PARTIAL_REQUEST = 'Claude Code sent only part of this conversation.'
+
+// The host keeps the bar's state in memory across /reload-plugins. Keep only
+// the confirmed route here, never the prompt, tool output or credentials.
+async function updateWorker($: EngineInterface, agentId: string, turnId: string, run?: Run) {
+  await updateView($, state => {
+    const workers = state.workers ?? []
+    if (run) {
+      if (!run.connection || run.retired || run.failure || run.turnId !== turnId || state.owner !== run.sessionId) return state
+      const worker = { agentId, turnId, model: run.model, endpoint: run.connection.base }
+      return { ...state, workers: [...workers.filter(w => w.agentId !== agentId), worker] }
+    }
+    const remaining = workers.filter(w => w.agentId !== agentId || w.turnId !== turnId)
+    return remaining.length === workers.length ? state : { ...state, workers: remaining }
+  }).catch(() => undefined)
+}
 
 function label(model: string): string {
   return model.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 200)
@@ -57,13 +75,13 @@ function label(model: string): string {
 
 async function fail($: EngineInterface, run: Run, phase: string, reason: string, response?: HttpResponse) {
   const status = response?.status
-  const firstFailure = !run.failed
-  run.failed = true
+  const firstFailure = !run.failure
   const detail = status === 429 ? 'Rate limit reached. Try again later or choose another model.'
     : status === 401 || status === 403 ? 'Ollama authorization failed. Check sign-in.'
     : status === 404 && phase === 'preparation' ? 'Ollama could not find this model. Check the model in Settings.'
     : status === 413 ? 'The request is too large. Shorten the conversation and try again.'
     : status !== undefined && status >= 500 ? 'Ollama is unavailable. Try again later.'
+    : phase === 'history' && !run.worker && reason === PARTIAL_REQUEST ? `${reason} Retry this message. If it happens again, start a new conversation.`
     : phase === 'history' ? `${reason} ${run.workflow ? 'Rerun the workflow.' : run.worker ? 'Rerun this subagent.' : 'Start a new conversation.'}`
     : reason
   run.failure = phase === 'connection' ? detail
@@ -136,7 +154,7 @@ function templateOnly({ system, tools }: Body): HistoryEntry {
 function remember(run: Run, loop: string, body: Body): void {
   if (run.retired) return
   const key = historyKey(run.sessionId, loop)
-  history.set(key, run.model ? { request: body, turnId: run.turnId, rows: [] } : templateOnly(body))
+  history.set(key, run.model ? { request: body, turnId: run.turnId, rows: [] } : { ...templateOnly(body), native: true })
 }
 
 async function continuesRememberedReply($: EngineInterface, entry: HistoryEntry): Promise<boolean> {
@@ -147,40 +165,37 @@ async function continuesRememberedReply($: EngineInterface, entry: HistoryEntry)
   return Array.isArray(following) && following.length < 4096 && following.every(row => row.role === 'user')
 }
 
-async function forwardNative(run: Run, loop: string, e: Parameters<Hook<'http.fetch'>>[1], next: Parameters<Hook<'http.fetch'>>[2], body: Body) {
-  // The native engine resolves aliases when starting a step; raw HTTP cannot.
-  // body is this request parsed once already; a cleaned copy keeps its model.
-  if (body.model === 'default') return { deny: CHOOSE_NATIVE }
-  const result = await next(e)
-  // Only a later Ollama continuation reads this, and it takes the messages from
-  // the transcript. Keep the system prompt and tools, not the conversation.
-  if (result.value?.ok && (body.thread === undefined || body.thread.type === 'create') && body.system !== undefined) {
-    remember(run, loop, body)
-  }
-  return result
-}
-
-async function snapshot($: EngineInterface, stepModel: string, worker: boolean): Promise<Run> {
+async function snapshot($: EngineInterface, stepModel: string, worker: boolean, agentId?: string): Promise<Run> {
   const sessionId = await $.session.id()
-  const preferences = await getPreferences($)
+  const preferences = await getPreferences($).catch(() => undefined)
+  const view = await readView($).catch(() => undefined)
   // A /clear during the store read must not pair one chat's settings with
-  // another chat's history. Stop this step if the owner changed.
-  if (sessionId !== await $.session.id()) throw new Error('Chat changed while capturing the run.')
+  // another chat's history. Keep a failed run so http.fetch can deny the
+  // request explicitly even when the host continues after a hook error.
+  if (!preferences || sessionId !== await $.session.id()) {
+    return { sessionId, stepModel, worker, model: '',
+      failure: 'Could not confirm the Ollama settings for this chat. Check the settings and retry.' }
+  }
   const enabled = preferences.enabled && (worker || preferences.mode === 'full')
   const model = enabled ? preferences.model : ''
   const effort = worker ? preferences.subagentEffort : preferences.fullEffort
-  const view = await readView($).catch(() => undefined)
   if (!noticeRevisions.has(sessionId)) noticeRevisions.set(sessionId, ++noticeSequence)
   const run: Run = {
-    sessionId, stepModel, model, effort, failed: false, accepted: false, worker,
+    sessionId, stepModel, model, effort, worker,
+    previousWorker: agentId && view?.owner === sessionId ? view.workers?.find(w => w.agentId === agentId) : undefined,
     previousNotice: view?.notice, previousConnectionIssue: view?.connectionIssue,
     previousWarningTurn: view?.routingWarning?.turnId, noticeRevision: noticeRevisions.get(sessionId),
   }
   if (model) {
     try {
-      run.connection = await getConnection($)
+      const connection = await getConnection($)
       if (sessionId !== await $.session.id()) throw new Error('Chat changed while capturing the connection.')
-      run.modelInfo = await captureWindow($, run, run.connection, model).catch(() => undefined)
+      run.connection = connection
+      if (view?.endpoint && view.endpoint !== connection.base) {
+        await updateView($, state => state.owner === sessionId && state.endpoint === view.endpoint
+          ? atEndpoint(state, connection.base) : state)
+      }
+      run.modelInfo = await captureWindow($, run, connection, model).catch(() => undefined)
     }
     catch { await fail($, run, 'connection', INVALID_CONNECTION) }
   }
@@ -191,7 +206,7 @@ export async function executionSpawn($: Parameters<Hook<'agent.spawn'>>[0], e: P
   // An active worker keeps its snapshot. A completed worker's next invocation
   // captures settings again, even when the host reuses its agent id.
   if (e.resume && agents.has(e.resume.agentId)) return next(e)
-  const run = await snapshot($, e.model ?? e.parentModel, true)
+  const run = await snapshot($, e.model ?? e.parentModel, true, e.resume?.agentId)
   let started: Awaited<ReturnType<typeof next>>
   try { started = await next(e) }
   catch (error) {
@@ -208,7 +223,7 @@ export async function executionSpawn($: Parameters<Hook<'agent.spawn'>>[0], e: P
 }
 
 async function adoptWorker($: EngineInterface, agentId: string, stepModel: string): Promise<Run> {
-  const run = await snapshot($, stepModel, true)
+  const run = await snapshot($, stepModel, true, agentId)
   run.forked = true
   const existing = agents.get(agentId)
   if (existing) {
@@ -226,7 +241,7 @@ export const recordResponse: Hook<'session.append'> = async ($, e, next) => {
   const entry = owner && history.get(historyKey(owner, e.agentId ?? MAIN))
   if (!entry || !entry.rows || !entry.turnId) return next(e)
   const run = worker ?? turns.get(entry.turnId)
-  if (!run?.accepted || run.turnId !== entry.turnId) return next(e)
+  if (run?.request !== 'accepted' || run.turnId !== entry.turnId) return next(e)
 
   // Reserve the row before awaiting the host so parallel appends stay ordered.
   const rows = entry.rows
@@ -251,7 +266,7 @@ export async function* executionStep($: Parameters<Hook<'turn.step'>>[0], e: Par
       run = await snapshot($, e.model, false)
       turns.set(e.turnId, run)
     }
-  } else if (e.agentId && run.failed && run.turnId && run.turnId !== e.turnId) {
+  } else if (e.agentId && run.failure && run.turnId && run.turnId !== e.turnId) {
     // A resumed worker gets fresh settings after a failed turn.
     const stale = run
     run = Object.assign(await snapshot($, e.model, true), { workflow: stale.workflow, forked: stale.forked, resolvedModel: stale.resolvedModel })
@@ -259,11 +274,12 @@ export async function* executionStep($: Parameters<Hook<'turn.step'>>[0], e: Par
     await releaseWindow($, stale).catch(() => undefined)
   }
   if (run.turnId !== e.turnId) run.routing = undefined
+  if (run.previousWorker?.turnId !== e.turnId) run.previousWorker = undefined
   run.turnId = e.turnId
   // A fallback can change the host's model between steps of the same turn.
   run.stepModel = e.model
   if (e.model === 'default' && !run.worker) run.resolvedModel = await $.session.model().catch(() => undefined)
-  run.accepted = false
+  run.request = undefined
   run.requestId = undefined
   inFlight.set(loop, run)
   try {
@@ -271,45 +287,42 @@ export async function* executionStep($: Parameters<Hook<'turn.step'>>[0], e: Par
     const result = yield* next(e)
     // The host can answer without exposing its model request to this mod.
     // Only a request accepted for this turn counts, even across tool steps.
-    if (run.accepted) run.routing = 'confirmed'
-    else if (result.stopReason && !next.signal?.aborted) run.routing ??= 'missed'
+    if (result.stopReason && !next.signal?.aborted) run.routing ??= 'missed'
     return result
   } catch (error) {
-    if (run.accepted && !run.failed && !next.signal?.aborted) await fail($, run, 'stream', 'The response was interrupted before it finished.')
+    if (run.request === 'accepted' && !run.failure && !next.signal?.aborted) await fail($, run, 'stream', 'The response was interrupted before it finished.')
     throw error
   } finally {
     if (inFlight.get(loop) === run) inFlight.delete(loop)
+    if (e.agentId && (run.failure || next.signal?.aborted)) await updateWorker($, e.agentId, e.turnId)
   }
 }
 
 export async function executionCompact($: Parameters<Hook<'session.compact'>>[0], e: Parameters<Hook<'session.compact'>>[1], next: Parameters<Hook<'session.compact'>>[2]) {
   const loop = e.agentId ?? MAIN
   if (compactions.has(loop)) return next(e)
-  const worker = e.agentId ? agents.get(e.agentId) : undefined
-  if (e.agentId && !worker) return next(e)
-  const run: Run = worker
-    ? { sessionId: worker.sessionId, connection: worker.connection, model: worker.model, effort: worker.effort, stepModel: worker.stepModel,
-        failed: false, accepted: false, worker: true, workflow: worker.workflow }
-    : await snapshot($, await $.session.model(), false)
+  const owner = e.agentId ? agents.get(e.agentId) : inFlight.get(loop)
+  if (e.agentId && !owner) return next(e)
+  const run: Run = owner ? { ...owner, request: undefined } : await snapshot($, await $.session.model(), false)
   compactions.set(loop, run)
   const key = historyKey(run.sessionId, loop)
   const previous = history.get(key)
   try {
     const result = await next(e)
     // Compaction can keep the last reply's UUID while replacing its entire prefix.
-    if (result.messages && previous && history.get(key) === previous) {
+    if (e.trigger !== 'precompute' && result.messages && previous && history.get(key) === previous) {
       history.set(key, templateOnly(previous.request))
     }
     return result
   } finally {
     if (compactions.get(loop) === run) compactions.delete(loop)
-    if (!worker) await releaseWindow($, run).catch(() => undefined)
+    if (!owner) await releaseWindow($, run).catch(() => undefined)
   }
 }
 
 async function updateRoutingWarning($: EngineInterface, run: Run, current: () => boolean) {
   const { turnId, model, routing, previousWarningTurn } = run
-  if (!model || !turnId || run.failed || !routing || (routing === 'confirmed' && !previousWarningTurn)) return
+  if (!model || !turnId || run.failure || !routing || (routing === 'confirmed' && !previousWarningTurn)) return
   await updateView($, state => {
     const { preferences } = state
     if (!current() || state.owner !== run.sessionId || noticeRevisions.get(run.sessionId) !== run.noticeRevision ||
@@ -327,14 +340,18 @@ export async function executionComplete($: Parameters<Hook<'turn.complete'>>[0],
   const run = agent ? agents.get(agent) : turns.get(e.turnId)
   // The host can reuse an agent ID before delivering a previous completion.
   // Check again after callbacks that may have started the replacement turn.
-  if (!run) return next(e)
+  if (!run) {
+    // A worker can finish after a reload without taking another step.
+    if (agent) await updateWorker($, agent, e.turnId)
+    return next(e)
+  }
   // An agent can be cancelled before its first step supplies a turn ID.
   run.turnId ??= e.turnId
   if (run.turnId !== e.turnId) return next(e)
   const current = () => run.turnId === e.turnId && (agent ? agents.get(agent) : turns.get(e.turnId)) === run
   let completed = false
   try {
-    if (run.model && !run.failed && !e.isAborted) {
+    if (run.model && !run.failure && !e.isAborted) {
       if (e.reason === 'error') await fail($, run, 'response', 'Claude Code reported an API error before the answer finished.')
       if (e.reason === 'refusal') await fail($, run, 'refusal', 'The model declined the request.')
     }
@@ -349,13 +366,15 @@ export async function executionComplete($: Parameters<Hook<'turn.complete'>>[0],
       agents.delete(agent)
       if (inFlight.get(agent) === run) inFlight.delete(agent)
       history.delete(historyKey(run.sessionId, agent))
+      await updateWorker($, agent, e.turnId)
       await releaseWindow($, run).catch(() => undefined)
     } else if (!agent && current()) {
+      run.retired = true
       const entry = history.get(historyKey(run.sessionId, MAIN))
       if (entry?.turnId === e.turnId) {
         entry.rows = undefined
         entry.turnId = undefined
-        if (!completed || e.reason !== 'answer' || e.isAborted || !run.accepted || run.failed) {
+        if (!completed || e.reason !== 'answer' || e.isAborted || run.request !== 'accepted' || run.failure) {
           history.set(historyKey(run.sessionId, MAIN), templateOnly(entry.request))
         } else if (!entry.replyUuid) {
           const rows = await $.session.messages({ last: 1 }).catch(() => undefined)
@@ -374,15 +393,6 @@ function header(headers: Record<string, string> | undefined, name: string): stri
   return Object.entries(headers ?? {}).find(([key]) => key.toLowerCase() === name)?.[1] ?? ''
 }
 
-function hasHeader(headers: Record<string, string> | undefined, name: string): boolean {
-  return Object.keys(headers ?? {}).some(key => key.toLowerCase() === name)
-}
-
-function compactionLoop(agentId: string): string {
-  if (agentId) return agentId
-  return compactions.size === 1 ? [...compactions.keys()][0]! : MAIN
-}
-
 function forkedLoop(): string {
   const loops = [...inFlight].filter(([loop, run]) => loop !== MAIN && run.forked).map(([loop]) => loop)
   return loops.length === 1 ? loops[0]! : ''
@@ -394,126 +404,167 @@ function matchesStepModel(model: string | undefined, step: string): boolean {
   return step === 'default' || model.replace(/\[1m\]$/i, '') === step.replace(/\[1m\]$/i, '')
 }
 
-export async function executionFetch($: Parameters<Hook<'http.fetch'>>[0], e: Parameters<Hook<'http.fetch'>>[1], next: Parameters<Hook<'http.fetch'>>[2]) {
-  // Only inspect the engine's messages requests. Conversation and auxiliary
-  // markers below decide which of those belong to this run.
-  if (next.origin.plugin !== 'engine' || !/\/v1\/messages(?:\?|$)/.test(e.url) || typeof e.init?.body !== 'string') return next(e)
-  const compacting = hasHeader(e.init.headers, 'x-claude-code-compaction')
-  const loop = compacting ? compactionLoop(header(e.init.headers, 'x-claude-code-agent-id'))
-    : header(e.init.headers, 'x-claude-code-agent-id') || (header(e.init.headers, 'x-claude-code-agent-type') ? forkedLoop() : MAIN)
-  let run = compacting ? compactions.get(loop) : loop ? inFlight.get(loop) : undefined
-  if (run?.retired) return { deny: 'The chat ended before this request could be sent.' }
+function workerRouteChanged(run: Run): boolean {
+  const previous = run.previousWorker
+  return !!previous && (previous.model !== run.model || previous.endpoint !== run.connection?.base)
+}
+
+// A thrown hook can let the host continue with the original request.
+// Check the fields used to classify requests before touching either route.
+function messageBody(raw: string): Body | undefined {
   let body: Body
-  try { body = JSON.parse(e.init.body) }
-  catch { return run?.model ? fail($, run, 'preparation', 'The request body is invalid.') : next(e) }
-  // WebSearch forwards optional empty arrays, but the API requires these
-  // fields to be absent or nonempty. Keep every supplied domain restriction.
+  try { body = JSON.parse(raw) } catch { return }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return
+  const { model, thread, tools, system, messages } = body
+  if (model !== undefined && typeof model !== 'string') return
+  if (thread !== undefined && (!thread || typeof thread !== 'object' || Array.isArray(thread))) return
+  if (messages !== undefined && (!Array.isArray(messages) || messages.some(row => !row ||
+    (typeof row.content !== 'string' && (!Array.isArray(row.content) || row.content.some(block => !block)))))) return
+  if (tools !== undefined && (!Array.isArray(tools) || tools.some(tool =>
+    !tool || typeof tool !== 'object' || (tool.type !== undefined && typeof tool.type !== 'string')))) return
+  if (system !== undefined && typeof system !== 'string' && (!Array.isArray(system) || system.some(block =>
+    !block || typeof block !== 'object' || (block.text !== undefined && typeof block.text !== 'string')))) return
+  return body
+}
+
+async function nativeRequest(e: Fetch[1], next: Fetch[2], body: Body, rewrite = false): ReturnType<Fetch[2]> {
+  if (body.model === 'default') return { deny: CHOOSE_NATIVE }
+  const cleaned = withoutUnsignedThinking(body)
+  return next(cleaned || rewrite ? { ...e, init: { ...e.init, body: cleaned ?? JSON.stringify(body) } } : e)
+}
+
+export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetch[2]) {
+  if (next.origin.plugin !== 'engine' || !/\/v1\/messages(?:\?|$)/.test(e.url) || typeof e.init?.body !== 'string') return next(e)
+  const headers = Object.fromEntries(Object.entries(e.init.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]))
+  const agent = headers['x-claude-code-agent-id']
+  const loop = agent || (headers['x-claude-code-agent-type'] ? forkedLoop() : MAIN)
+  // A custom provider can omit the compaction header. Match the active
+  // lifecycle hook by loop, or the sole tagged summary when it has no id.
+  const tagged = 'x-claude-code-compaction' in headers
+  const summary = tagged && !agent && compactions.size === 1 ? compactions.values().next().value : compactions.get(loop)
+  const compacting = tagged || !!summary
+  const run = compacting ? summary : inFlight.get(loop)
+  if (run?.retired || next.signal.aborted) return { deny: 'Request cancelled.' }
+  const body = messageBody(e.init.body)
+  if (!body) {
+    if (run?.failure) return { deny: run.failure }
+    return run?.model ? fail($, run, 'preparation', 'The request body is invalid.') : next(e)
+  }
+
+  // WebSearch includes empty lists that the native API rejects.
+  const tools = body.tools ?? []
   let changed = false
-  for (const tool of body.tools ?? []) {
+  for (const tool of tools) {
     if (!tool.type?.startsWith('web_search')) continue
     for (const field of ['allowed_domains', 'blocked_domains'] as const) {
-      if (Array.isArray(tool[field]) && tool[field].length === 0) {
+      if (tool[field]?.length === 0) {
         delete tool[field]
         changed = true
       }
     }
   }
-  if (changed) e = { ...e, init: { ...e.init, body: JSON.stringify(body) } }
-  if (compacting) return compactionFetch($, run, e, next, body)
-  const beta = header(e.init?.headers, 'anthropic-beta')
-  const requestClass = header(e.init?.headers, 'x-claude-code-request-class')
-  const firstPartyClass = header(e.init?.headers, 'x-claude-1p-request-class')
-  const markedAuxiliary = beta.includes('auto-mode-classifier') || beta.includes('claude-code-side-query') ||
-    requestClass === 'auxiliary' || firstPartyClass === 'followup-generation' || firstPartyClass === 'summary-extraction'
-  // Native side requests keep the model the host chose, even after the step ends.
-  if (markedAuxiliary) {
-    if (body.model === 'default') return { deny: CHOOSE_NATIVE }
-    const cleaned = withoutUnsignedThinking(body)
-    return next(cleaned ? { ...e, init: { ...e.init, body: cleaned } } : e)
-  }
-  const tools = body.tools ?? []
-  const continued = body.thread?.type !== undefined && body.thread.type !== 'create'
-  const knownConversation = (Array.isArray(body.system) && body.system.some(block => block.text?.startsWith('x-anthropic-billing-header:'))) || body.thread !== undefined
-  // Matching the active step's chosen model AND a conversation marker prevents
-  // unrelated permission classifiers, suggestions and tool-side calls routing.
-  const auxiliary = tools.length > 0 && tools.every(tool => tool.input_schema === undefined)
-  // A tool's side request in this loop, such as WebFetch reading a page with
-  // the small model, names its own model and sends neither tools nor a thread.
-  // Handle it as it is between steps, rather than as this step's request.
-  if (run && !tools.length && !body.thread) {
-    // For a bare request, "default" alone cannot distinguish the main
-    // conversation from a tool's own model. Use the host's captured model.
-    const expected = run.stepModel === 'default' && body.model !== 'default'
-      ? run.resolvedModel || run.stepModel : run.stepModel
-    if (!matchesStepModel(body.model, expected)) run = undefined
+  const beta = headers['anthropic-beta'] ?? ''
+  const kind = headers['x-claude-1p-request-class']
+  const side = beta.includes('auto-mode-classifier') || beta.includes('claude-code-side-query') ||
+    headers['x-claude-code-request-class'] === 'auxiliary' || kind === 'followup-generation' || kind === 'summary-extraction' ||
+    (!body.thread && tools.length > 0 && tools.every(tool => tool.input_schema === undefined))
+  if (!tagged && side) return nativeRequest(e, next, body, changed)
+
+  const ambiguous = !agent && (compacting ? compactions.size > 1 : !run && compactions.size > 0)
+  if (ambiguous && [...compactions.values()].some(r => r.model || r.failure)) {
+    return { deny: 'Cannot match this compaction to one conversation. Retry when the other compaction finishes.' }
   }
   if (!run) {
-    if (knownConversation && !auxiliary && body.model && await isOllamaModel($, body.model)) {
-      // With no step to own this request, do not report a failure against the chat.
-      const reason = OUTSIDE_STEP
-      try { $.ui.log(reason, { to: 'debug' }) } catch { /* The request still has to be denied. */ }
-      return { deny: reason }
+    if (agent) {
+      const state = await readView($).catch(() => undefined)
+      if (!state || state.workers?.some(w => w.agentId === agent)) {
+        return { deny: 'Cannot verify the subagent’s Ollama settings after a reload. Rerun this subagent.' }
+      }
     }
-    return next(e)
+    if (!loop && [...inFlight.values()].some(r => r.forked && (r.model || r.failure))) {
+      return { deny: 'Cannot match this request to one subagent. Rerun the affected subagents separately.' }
+    }
+    if (body.model && await isOllamaModel($, body.model).catch(() => true)) return { deny: OUTSIDE_STEP }
+    return nativeRequest(e, next, body, changed)
   }
-  // The native SDK can retry inside this same step after a stream breaks.
-  // Once accepted, replay could repeat output or tool calls. A new tool-loop
-  // step gets a fresh marker in executionStep; auxiliary requests are separate.
-  if (run.model && knownConversation && !auxiliary && (run.accepted || run.failed)) return run.failed
-    ? { deny: run.failure! }
-    : { deny: 'The Ollama response was interrupted; this request cannot be replayed. Choose a model with /ollama model or start a new turn.' }
-  if (!run.model) {
-    if (!matchesStepModel(body.model, run.stepModel) || auxiliary || !knownConversation) return next(e)
-    const cleaned = withoutUnsignedThinking(body)
-    const request = cleaned ? { ...e, init: { ...e.init, body: cleaned } } : e
-    return forwardNative(run, loop, request, next, body)
+
+  // WebFetch can ask a different model a bare question inside a step.
+  // The billing header is optional and says nothing about request ownership.
+  if (!compacting && !tools.length && !body.thread) {
+    const expected = run.stepModel === 'default' && body.model !== 'default' ? run.resolvedModel || run.stepModel : run.stepModel
+    if (!matchesStepModel(body.model, expected)) return nativeRequest(e, next, body, changed)
   }
-  if (auxiliary || !knownConversation) {
-    const cleaned = withoutUnsignedThinking(body)
-    const request = cleaned ? { ...e, init: { ...e.init, body: cleaned } } : e
-    return next(request)
+  if (run.failure) return { deny: run.failure }
+  if (workerRouteChanged(run)) return { deny: 'Ollama settings changed during this run. Rerun this subagent.' }
+  if (run.request) return { deny: 'This Ollama request has already started and cannot be replayed. Start a new turn.' }
+  if (!compacting && !matchesStepModel(body.model, run.stepModel)) {
+    return run.model ? fail($, run, 'routing', 'The conversation request did not match the active Claude Code step.') : next(e)
   }
-  if (!matchesStepModel(body.model, run.stepModel)) {
-    return fail($, run, 'routing', 'The conversation request did not match the active Claude Code step.')
+
+  if (!run.model && body.model && !body.model.startsWith('claude-') && await isOllamaModel($, body.model).catch(() => true)) {
+    return { deny: compacting ? 'Ollama routing is off. ' + CHOOSE_NATIVE : CHOOSE_NATIVE }
   }
-  if (next.signal.aborted) return { deny: 'Request cancelled.' }
-  if (!run.connection) return fail($, run, 'connection', INVALID_CONNECTION)
-  if (body.thread !== undefined && body.thread.type !== 'create' && body.thread.type !== 'continue') {
-    return fail($, run, 'history', 'This conversation continuation is not supported.')
-  }
-  let whole: Body = { ...body, thread: undefined }
-  if (continued) {
+  if (run.model && !compacting) run.request = 'pending'
+  // After an Ollama reply or a reload, Claude may not know the previous ID.
+  // Rebuild once and let Claude own the new thread from then on.
+  const restart = !run.model && !run.worker && !compacting && body.thread?.type === 'continue' &&
+    !history.get(historyKey(run.sessionId, loop))?.native
+  let whole = body
+  if (body.thread && body.thread.type !== 'create' && (run.model || restart)) {
+    if (compacting || body.thread.type !== 'continue') return fail($, run, 'history', 'This conversation continuation is not supported.')
     const restored = await continuation($, run, loop, body, next.signal).catch(() => 'The conversation history could not be read.')
     if (next.signal.aborted || run.retired) return { deny: 'Request cancelled.' }
-    if (typeof restored === 'string') return fail($, run, 'history', restored)
+    if (typeof restored === 'string') return restart ? { deny: restored + ' Start a new conversation.' } : fail($, run, 'history', restored)
     whole = restored
+    if (restart) whole.thread = { type: 'create' }
   }
-  return sendToOllama($, run, run.connection, whole, next, () => remember(run, loop, whole))
+
+  if (!run.model) {
+    const response = await nativeRequest(e, next, whole, changed || whole !== body)
+    if (!compacting && response.value?.ok && whole.thread?.type !== 'continue') remember(run, loop, whole)
+    return response
+  }
+  if (!run.connection) return fail($, run, 'connection', INVALID_CONNECTION)
+  whole.thread = undefined
+  return sendToOllama($, run, run.connection, whole, next, compacting ? undefined : loop)
 }
 
 async function continuation($: EngineInterface, run: Run, loop: string, body: Body, signal: AbortSignal): Promise<Body | string> {
-  const entry = history.get(historyKey(run.sessionId, loop))
-  // Claude's transcript omits the system prompt and tool definitions. After
-  // a reload we need a fresh full request before we can handle a delta.
-  if (!entry) return 'The original request is no longer in memory.'
+  const cached = history.get(historyKey(run.sessionId, loop))
   const added = body.messages ?? []
   const userUpdate = added.some(message => message.role === 'user') &&
     added.every(message => message.role === 'user' || message.role === 'system')
+  // A reload drops the in-memory prefix. Claude can still send the full system
+  // prompt and tools with a message delta. The transcript alone lacks both.
+  const hasPrompt = typeof body.system === 'string' ? body.system.trim()
+    : body.system?.some(block => block.text?.trim() && !block.text.startsWith('x-anthropic-billing-header:'))
+  if (!cached) {
+    if (!userUpdate || !hasPrompt || !Array.isArray(body.tools)) return PARTIAL_REQUEST
+    if (run.worker) {
+      // Only resume this worker's own tool exchange on its original route.
+      const results = added.some(row => row.role === 'user' && Array.isArray(row.content) && row.content.some(b => b.type === 'tool_result'))
+      if (!run.previousWorker || loop === MAIN || !results) return PARTIAL_REQUEST
+    }
+  }
+  const entry = cached ?? templateOnly(body)
+  const before = entry.request
+  // Continuations may replace the system prompt or tools independently.
+  const complete = (messages: Body['messages']): Body => ({
+    ...body, system: hasPrompt ? body.system : before.system, tools: body.tools ?? before.tools, thread: undefined, messages,
+  })
   const sameTurn = entry.turnId !== undefined && entry.turnId === run.turnId
   const current = loop === MAIN && userUpdate && await continuesRememberedReply($, entry)
   // Main replies must still belong to this branch. Workers can keep running
   // after the chat changes, and workflows have no readable transcript.
-  if (sameTurn && userUpdate && entry.request.messages?.length && entry.rows?.length && (run.worker || current)) {
+  if (sameTurn && userUpdate && before.messages?.length && entry.rows?.length && (run.worker || current)) {
     const reply = matchingReply(entry.rows, added)
-    if (reply && run.worker) return wholeRequest(entry.request, body, reply)
-    if (reply && Array.isArray(reply.content) && reply.content.some(block => block.type === 'tool_use')) {
-      if (run.sessionId !== await $.session.id()) return 'The chat changed before its continuation could be sent.'
-      return wholeRequest(entry.request, body, reply)
+    if (reply && (run.worker || Array.isArray(reply.content) && reply.content.some(block => block.type === 'tool_use'))) {
+      if (!run.worker && run.sessionId !== await $.session.id()) return 'The chat changed before its continuation could be sent.'
+      return complete([...before.messages, reply, ...added])
     }
   }
   if (run.workflow) return 'The workflow agent’s previous reply could not be matched to this request.'
 
-  const before = entry.request
   if (signal.aborted || run.sessionId !== await $.session.id()) return 'The chat changed before its continuation could be sent.'
 
   // Read just the reply when the prefix is still valid. The API may expand
@@ -527,42 +578,24 @@ async function continuation($: EngineInterface, run: Run, loop: string, body: Bo
     ? tail : await $.session.messages(source)
   if (run.sessionId !== await $.session.id()) return 'The chat changed before its continuation could be sent.'
   const messages = Array.isArray(transcript) ? transcript : []
+  // A capped read cannot establish that we have the start of the chat.
+  if ((!keepPrefix && messages.length >= 4096) || (!cached && messages[0]?.role !== 'user')) return PARTIAL_REQUEST
   const lastAssistant = messages.findLastIndex(message => message.role === 'assistant')
   const reply = messages[lastAssistant]
   if (!reply) return run.worker && entry.rows?.length
     ? 'The subagent’s previous reply could not be matched to this request.' : 'The previous assistant response is unavailable.'
   if (userUpdate) {
     if (!toolResultsMatch(reply, added)) return 'The tool results do not match the previous assistant response.'
-    const prefix = keepPrefix ? before : { ...before, messages: messages.slice(0, lastAssistant) }
-    return wholeRequest(prefix, body, reply)
+    const prefix = keepPrefix ? before.messages : messages.slice(0, lastAssistant)
+    return complete([...(prefix ?? []), reply, ...added])
   }
   if (added.length && JSON.stringify(messages.slice(-added.length)) === JSON.stringify(added)) {
-    return { ...before, ...body, system: before.system, tools: body.tools ?? before.tools, thread: undefined, messages }
+    return complete(messages)
   }
   return 'This continuation cannot be reconstructed safely.'
 }
 
-async function compactionFetch($: Parameters<Hook<'http.fetch'>>[0], run: Run | undefined, e: Parameters<Hook<'http.fetch'>>[1], next: Parameters<Hook<'http.fetch'>>[2], body: Body) {
-  if (!run?.model) {
-    if (body.model && await isOllamaModel($, body.model)) {
-      const reason = run
-        ? 'Ollama routing is off for this conversation, so Claude Code cannot compact it with an Ollama model. Turn on Ollama with /ollama full, or choose a Claude model with /model.'
-        : OUTSIDE_STEP
-      try { $.ui.log(reason, { to: 'debug' }) } catch { /* The request still has to be denied. */ }
-      return { deny: reason }
-    }
-    const cleaned = withoutUnsignedThinking(body)
-    return next(cleaned ? { ...e, init: { ...e.init, body: cleaned } } : e)
-  }
-  if (next.signal.aborted) return { deny: 'Request cancelled.' }
-  if (!run.connection) return fail($, run, 'connection', INVALID_CONNECTION)
-  if (body.thread !== undefined && body.thread.type !== 'create') {
-    return fail($, run, 'history', 'This compaction request continues a conversation thread, which is not supported.')
-  }
-  return sendToOllama($, run, run.connection, { ...body, thread: undefined }, next, () => {})
-}
-
-async function sendToOllama($: Parameters<Hook<'http.fetch'>>[0], run: Run, connection: Connection, whole: Body, next: Parameters<Hook<'http.fetch'>>[2], accepted: () => void) {
+async function sendToOllama($: EngineInterface, run: Run, connection: Connection, whole: Body, next: Fetch[2], loop?: string) {
   run.requestId = undefined
   if (whole.tools?.some(tool => tool.allowed_domains?.length || tool.blocked_domains?.length)) {
     return fail($, run, 'request', 'Web search domain restrictions are not supported by this route.')
@@ -592,9 +625,13 @@ async function sendToOllama($: Parameters<Hook<'http.fetch'>>[0], run: Run, conn
   // Once headers were accepted, the native engine owns the stream. Do not catch
   // subsequent read failures or replay any output/tool effects.
   if (response.value?.ok) {
-    run.accepted = true
     run.requestId = header(response.value.headers, 'x-request-id') || undefined
-    accepted()
+    if (loop && !run.retired && !run.failure && !next.signal.aborted) {
+      run.request = 'accepted'
+      remember(run, loop, whole)
+      if (run.worker && run.turnId && run.routing !== 'confirmed') await updateWorker($, loop, run.turnId, run)
+      run.routing = 'confirmed'
+    }
     if (run.previousConnectionIssue && run.previousConnectionIssue === new OllamaConnectionError(connection.base).message) {
       const base = connection.base
       await updateView($, state => state.owner === run.sessionId && state.endpoint === base && state.connectionIssue === run.previousConnectionIssue

@@ -55,6 +55,15 @@ function contextLengthOptions(window: ModelWindow | undefined) {
   return [{ value: 'auto', label }, ...options]
 }
 
+function subagentLabel(models: string[], main: string) {
+  const first = models[0]
+  if (!first) return
+  const count = `${models.length} ${models.length === 1 ? 'subagent' : 'subagents'}`
+  const distinct = new Set(models).size
+  if (distinct > 1) return `${count} · ${distinct} models`
+  return first === main ? count : `${count} · ${displayName(first)}`
+}
+
 export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>, state: ViewState, actions: UIActions) {
   const els = $.ui.resolve(e)
   const { Box, Button, Input, Select, Text } = els
@@ -110,6 +119,7 @@ export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>
   const native = preferences.mode === 'subagent'
   const modelId = !preferences.enabled ? '' : native ? await $.session.model().catch(() => '') : model
   const summary = preferences.enabled ? displayName(native && modelId === 'default' ? '' : modelId) : ''
+  const subagents = state.workers && subagentLabel(state.workers.map(worker => worker.model), native ? '' : modelId)
   const notice = state.notice || (preferences.enabled || state.settingsOpen ? state.connectionIssue : undefined)
   const warning = state.routingWarning
   function modelControl(label?: string) {
@@ -141,6 +151,7 @@ export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>
         <Box flexDirection="row" alignItems="center" flexWrap="wrap" columnGap={1} flexGrow={1} flexShrink={1} minWidth={0}>
           {summary ? <Text key="summary-status" weight="bold" color={native ? 'claude' : undefined} wrap="truncate-end">{summary}</Text> : null}
           {preferences.enabled && summaryEffort ? <Text key="summary-effort" dimColor wrap="truncate-end">{summaryEffort}</Text> : null}
+          {subagents ? <Text key="summary-subagents" dimColor wrap="truncate-end">{subagents}</Text> : null}
         </Box>
         {picker({ key: 'compact-mode', label: '', value: preferences.enabled ? preferences.mode : 'never',
           options: modeOptions, onSelect: value => actions.setMode(value as Mode | 'never') })}

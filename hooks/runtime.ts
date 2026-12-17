@@ -99,13 +99,19 @@ function forSession(current: ViewState, owner: string): ViewState {
   // Adopt an older activation's view once. A different chat always starts
   // compact, without an editor or notice left open by the previous chat.
   return { ...current, owner, ...(current.owner === undefined ? {} : {
-    settingsOpen: false, openMenu: null, notice: '', modelWindow: undefined, routingWarning: undefined,
+    settingsOpen: false, openMenu: null, notice: '', modelWindow: undefined, routingWarning: undefined, workers: undefined,
   }) }
 }
 
 export async function readView($: EngineInterface): Promise<ViewState> {
   const owner = await $.session.id()
   return forSession(await read($, view), owner)
+}
+
+// Another chat can change the shared address while this chat is open.
+export function atEndpoint(state: ViewState, endpoint: string): ViewState {
+  return state.endpoint === endpoint ? state : { ...state, endpoint, models: [], modelWindow: undefined,
+    connectionIssue: undefined, notice: '', routingWarning: undefined }
 }
 
 export async function notice($: EngineInterface, message: string): Promise<void> {

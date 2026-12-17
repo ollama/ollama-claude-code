@@ -56,7 +56,7 @@ function fixture(mode: Preferences['mode'] = 'full', reporting = false) {
   }) as unknown as FetchNext
   const request = (model: string, agentId?: string): FetchInput => ({
     url: 'https://api.anthropic.com/v1/messages',
-    init: { method: 'POST', headers: { authorization: 'native-secret', 'x-api-key': 'native-key', ...(agentId ? { 'x-claude-code-agent-id': agentId } : {}) }, body: JSON.stringify({ model, system: [{ type: 'text', text: 'x-anthropic-billing-header: test' }], messages: [{ role: 'user', content: 'hello' }], tools: [{ type: 'custom', name: 'Read', input_schema: {} }] }) },
+    init: { method: 'POST', headers: { authorization: 'native-secret', 'x-api-key': 'native-key', ...(agentId ? { 'x-claude-code-agent-id': agentId } : {}) }, body: JSON.stringify({ model, system: 'instructions', messages: [{ role: 'user', content: 'hello' }], tools: [{ type: 'custom', name: 'Read', input_schema: {} }] }) },
   })
   async function step(turnId: string, nativeModel: string, action: (model: string) => Promise<void>, agentId?: string, index = 0) {
     const downstream = async function* (e: { model: string }) {
@@ -187,6 +187,70 @@ test('aborted transport never starts a native fallback', async () => {
   expect(f.sent).toHaveLength(1)
 })
 
+test('only confirmed subagents appear in their chat until completion or failure', async () => {
+  const f = fixture('subagent', true)
+  const first = `${f.id}-first`
+  const second = `${f.id}-second`
+  const active = async () => (await readView(f.engine)).workers?.map(w => w.model) ?? []
+  await f.step(first, 'claude-native', async model => {
+    expect(await active()).toEqual([])
+    await f.send(model, undefined, first)
+    expect(await active()).toEqual(['ollama-model'])
+  }, first)
+  await f.run(first, first, 1)
+  f.preferences.model = 'second-model'
+  await f.run(second, second)
+  expect(await active()).toEqual(['ollama-model', 'second-model'])
+  f.setSessionId('another-chat')
+  expect(await active()).toEqual([])
+  f.setSessionId(f.id)
+  await f.finish(first, first)
+  expect(await active()).toEqual(['second-model'])
+  await f.step(second, 'claude-native', async model => {
+    expect((await f.send(model, { thread: { type: 'invalid' } }, second)).deny).toContain('not supported')
+  }, second, 1)
+  expect(await active()).toEqual([])
+  await f.finish(second, second)
+  expect(f.writes).toEqual([])
+})
+
+test('after reload only a confirmed worker can resume its own tool results on the same route', async () => {
+  for (const change of ['none', 'agentId', 'turnId', 'model', 'endpoint', 'disabled', 'new thread', 'tool', 'missing tools', 'no results']) {
+    const f = fixture('subagent', true)
+    const agentId = `${f.id}-worker`
+    const turnId = `${f.id}-turn`
+    const worker = { agentId, turnId, model: f.preferences.model, endpoint: 'http://127.0.0.1:11434' }
+    if (change in worker) Object.assign(worker, { [change]: 'different' })
+    if (change === 'disabled') f.preferences.enabled = false
+    if (change === 'new thread') f.preferences.model = 'different'
+    await updateView(f.engine, state => ({ ...state, workers: [worker] }))
+    const prompt = { role: 'user', content: 'worker task' }
+    const reply = { role: 'assistant', content: [{ type: 'tool_use', id: 'read', name: 'Read', input: {} }] }
+    const results = { role: 'user', content: [{ type: 'tool_result', tool_use_id: change === 'tool' ? 'different' : 'read', content: 'answer' }] }
+    f.engine.session.messages = (async (args: { agentId?: string }) => {
+      expect(args).toEqual({ agentId, as: 'api' })
+      return [prompt, reply, results]
+    }) as unknown as typeof f.engine.session.messages
+    await f.step(turnId, 'claude-native', async model => {
+      const response = await f.send(model, {
+        thread: { type: change === 'new thread' ? 'create' : 'continue' }, system: 'worker instructions',
+        tools: change === 'missing tools' ? undefined : [{ name: 'Read', input_schema: {} }],
+        messages: [change === 'no results' ? prompt : results],
+      }, agentId)
+      if (change === 'none') {
+        expect(response).toBe(ok)
+        expect(bodyOf(f.sent[0]).messages).toEqual([prompt, reply, results])
+        expect((await readView(f.engine)).workers).toEqual([worker])
+      } else {
+        expect(response.deny).toContain('Rerun this subagent.')
+        expect(f.sent).toHaveLength(0)
+      }
+    }, agentId, 1)
+    await f.finish(turnId, agentId)
+    expect(f.writes).toEqual([])
+  }
+})
+
 test('a resumed worker keeps its original settings until completion and then picks up changes', async () => {
   const f = fixture('subagent')
   const agentId = `${f.id}-worker`
@@ -233,14 +297,19 @@ test('a fork without an agent ID routes independently of the main request until 
   ])
 })
 
-test('two forked skills in flight leave their requests unrouted', async () => {
-  const f = fixture('full')
-  await f.step(`${f.id}-first`, 'claude-native', async () => {
-    await f.step(`${f.id}-second`, 'claude-native', async model => {
-      await executionFetch(f.engine, forkRequest(f, model), f.transport)
-    }, `${f.id}-second-fork`)
-  }, `${f.id}-first-fork`)
-  expect(f.sent.map(request => [request.url, bodyOf(request).model])).toEqual([['https://api.anthropic.com/v1/messages', 'claude-native']])
+test('ambiguous fork requests cannot fall through to Claude while routing is enabled', async () => {
+  for (const enabled of [true, false]) {
+    const f = fixture('full')
+    f.preferences.enabled = enabled
+    await f.step(`${f.id}-first`, 'claude-native', async () => {
+      await f.step(`${f.id}-second`, 'claude-native', async model => {
+        const result = await executionFetch(f.engine, forkRequest(f, model), f.transport)
+        if (enabled) expect(result.deny).toContain('subagent')
+        else expect(result).toBe(ok)
+      }, `${f.id}-second-fork`)
+    }, `${f.id}-first-fork`)
+    expect(f.sent).toHaveLength(enabled ? 0 : 1)
+  }
 })
 
 test('a worker keeps its own history until the matching turn completes', async () => {
@@ -592,7 +661,7 @@ test('a new chat cannot start a continuation with another chat’s system and to
   f.setSessionId('other-chat')
   f.stored.set('preferences:other-chat', { version: 1, value: f.preferences })
   await f.step('other-turn', 'claude-native', async model => {
-    expect((await f.continueWith(model)).deny).toContain('Start a new conversation.')
+    expect((await f.continueWith(model)).deny).toContain('Retry this message.')
   })
   expect(f.sent).toHaveLength(1)
 })
@@ -655,16 +724,52 @@ test('chat and worker requests never write to files or the plugin store in any m
   }
 })
 
-test('a resumed chat ignores old disk data and waits for a full request before routing', async () => {
-  const f = fixture()
+test('a model switch keeps the current conversation even after a plugin reload', async () => {
+  for (const reload of [false, true]) {
+    const f = fixture()
+    const system = [{ type: 'text', text: 'current instructions' }]
+    const tools = [{ type: 'custom', name: 'Read', input_schema: {} }]
+    const first = { role: 'user', content: 'hello' }
+    const second = { role: 'user', content: 'next' }
+    await f.step(f.id, 'claude-native', async model => {
+      expect(await f.send(model, { thread: { type: 'create' }, system, tools, messages: [first] })).toBe(ok)
+    })
+    await f.finish(f.id)
+    if (reload) forgetChat(f.id)
+    f.preferences.model = 'ergo:cloud'
+    await f.step(`${f.id}-switch`, 'claude-native', async model => {
+      expect(await f.send(model, { thread: { type: 'continue' }, system, tools, messages: [second] })).toBe(ok)
+    })
+    expect(f.sent).toHaveLength(2)
+    const body = bodyOf(f.sent[1])
+    expect(body.model).toBe('ergo:cloud')
+    expect(body.thread).toBeUndefined()
+    expect(body.system).toEqual(system)
+    expect(body.tools).toEqual(tools)
+    expect(body.messages).toEqual([first, { role: 'assistant', content: [{ type: 'text', text: 'previous reply' }] }, second])
+    expect(f.writes).toEqual([])
+    await f.finish(`${f.id}-switch`)
+    forgetChat(f.id)
+  }
+})
+
+test('a resumed chat ignores old disk data and stops when the prompt or tools are missing', async () => {
+  const f = fixture('full', true)
   await f.run()
   await f.finish(f.id)
   forgetChat(f.id)
   const key = JSON.stringify([f.id, 'main'])
   f.stored.set(`request-template-v1:${key}`, { version: 1, system: 'stale' })
-  await f.step(`${f.id}-partial`, 'claude-native', async model => {
-    expect((await f.continueWith(model)).deny).toContain('Start a new conversation.')
-  })
+  const partial = [{}, { system: 'prompt' }, { tools: [] }, { system: [{ type: 'text', text: 'x-anthropic-billing-header: test' }], tools: [] }]
+  for (const [i, fields] of partial.entries()) {
+    const id = `${f.id}-partial-${i}`
+    await f.step(id, 'claude-native', async model => {
+      const response = await f.send(model, { thread: { type: 'continue' }, messages: [{ role: 'user', content: 'next' }], ...fields })
+      expect(response.deny).toContain('Retry this message.')
+    })
+    await f.finish(id)
+  }
+  expect((await readView(f.engine)).notice).toContain('Retry this message.')
   expect(f.sent).toHaveLength(1)
   await f.step(`${f.id}-fresh`, 'claude-native', async model => {
     expect(await f.send(model, { thread: { type: 'create' }, system: 'fresh', tools: [], messages: [{ role: 'user', content: 'new' }] })).toBe(ok)
@@ -673,6 +778,7 @@ test('a resumed chat ignores old disk data and waits for a full request before r
     expect(await f.continueWith(model)).toBe(ok)
   }, undefined, 1)
   expect(bodyOf(f.sent.at(-1)).system).toBe('fresh')
+  expect((await readView(f.engine)).notice).toBe('')
   expect(f.writes).toEqual([])
 })
 
@@ -692,23 +798,37 @@ test('ending a chat retires uncompleted main turns but keeps an active worker pi
 })
 
 test('a late response cannot repopulate history after a chat or worker ends', async () => {
-  for (const worker of [false, true]) {
+  for (const end of ['clear', 'answer', 'worker']) {
     const f = fixture()
-    const agent = worker ? `${f.id}-worker` : undefined
+    const agent = end === 'worker' ? `${f.id}-worker` : undefined
     const late = Object.assign(async () => {
-      if (agent) await f.finish(f.id, agent)
-      else forgetChat(f.id)
+      if (end === 'clear') forgetChat(f.id)
+      else await f.finish(f.id, agent)
       return ok
     }, { signal: f.controller.signal, origin: { plugin: 'engine', tier: 'core' } }) as unknown as FetchNext
     await f.step(f.id, 'claude-native', async model => {
       await executionFetch(f.engine, f.request(model, agent), late)
     }, agent)
+    expect((await readView(f.engine)).workers).toBeUndefined()
     await f.step(`${f.id}-resume`, 'claude-native', async model => {
       const result = await f.continueWith(model, undefined, agent)
-      expect(result.deny).toContain(worker ? 'Rerun this subagent.' : 'Start a new conversation.')
+      expect(result.deny).toContain(agent ? 'Rerun this subagent.' : 'Retry this message.')
     }, agent)
     expect(f.sent).toHaveLength(0)
   }
+})
+
+test('a cached prompt cannot restore the missing start of a capped transcript', async () => {
+  const f = fixture('subagent')
+  await f.run()
+  await f.finish(f.id)
+  f.preferences.mode = 'full'
+  f.engine.session.messages = (async () => Array.from({ length: 4096 }, (_, i) =>
+    ({ role: i % 2 ? 'assistant' : 'user', content: 'part of a long conversation' }))) as unknown as typeof f.engine.session.messages
+  await f.step(`${f.id}-continue`, 'claude-native', async model => {
+    expect((await f.continueWith(model)).deny).toContain('only part of this conversation')
+  })
+  expect(f.sent).toHaveLength(1)
 })
 
 test('threaded tool results and new user input both survive normalized transcript reconstruction', async () => {
@@ -731,6 +851,17 @@ test('threaded tool results and new user input both survive normalized transcrip
   expect(messages.length).toBe(4)
   expect(messages[1].content).toEqual([toolUse])
   expect(messages.slice(2)).toEqual(delta)
+})
+
+test('concurrent retries in one step send only one Ollama request', async () => {
+  const f = fixture()
+  await f.step(f.id, 'claude-native', async model => {
+    const responses = await Promise.all([f.send(model), f.send(model)])
+    expect(f.sent).toHaveLength(1)
+    expect(responses.filter(r => r.deny)).toHaveLength(1)
+  })
+  await f.run(f.id, undefined, 1)
+  expect(f.sent).toHaveLength(2)
 })
 
 test('an accepted stream blocks same-step native retries but allows the next tool-loop step', async () => {
@@ -771,6 +902,15 @@ test('Off keeps native accepted-response retry behavior unchanged', async () => 
   expect(f.sent.every(request => request.url === 'https://api.anthropic.com/v1/messages')).toBe(true)
 })
 
+test('an older Ollama picker selection cannot reach Claude after routing is switched off', async () => {
+  const f = fixture()
+  f.preferences.enabled = false
+  await f.step(f.id, f.preferences.model, async model => {
+    expect((await f.send(model)).deny).toContain('/model')
+  })
+  expect(f.sent).toHaveLength(0)
+})
+
 test('an untracked Ollama request is denied without reporting a failed chat turn', async () => {
   const f = fixture('full', true)
   const result = await executionFetch(f.engine, f.request('ollama-model'), f.transport)
@@ -795,9 +935,31 @@ async function compact(f: ReturnType<typeof fixture>, input: Omit<CompactInput, 
   return { result, fetched }
 }
 
+test('unreadable chat settings stop inference and compaction without guessing the provider', async () => {
+  const f = fixture()
+  const key = `preferences:${f.id}`
+  f.stored.set(key, { version: 2, value: { enabled: true } })
+  const worker = `${f.id}-worker`
+  for (const agentId of [undefined, worker]) {
+    const turnId = agentId ?? f.id
+    await f.step(turnId, 'claude-native', async model => {
+      expect((await f.send(model, undefined, agentId)).deny).toContain('settings')
+    }, agentId)
+    const { fetched } = await compact(f, { trigger: 'auto', agentId }, () =>
+      executionFetch(f.engine, compactionRequest(f.request('claude-native', agentId)), f.transport))
+    expect(fetched?.deny).toContain('settings')
+    await f.finish(turnId, agentId)
+  }
+  expect(f.sent).toHaveLength(0)
+  expect(f.writes).toEqual([])
+  f.stored.set(key, { version: 2, value: f.preferences })
+  await f.run(`${f.id}-fixed`)
+  expect(f.sent[0]?.url).toBe('http://127.0.0.1:11434/v1/messages')
+})
+
 test('Full compacts a chat on a Claude model with Ollama while Subagents keeps it native', async () => {
   const full = fixture('full')
-  await compact(full, { trigger: 'manual' }, () => executionFetch(full.engine, compactionRequest(full.request('claude-native')), full.transport))
+  await compact(full, { trigger: 'manual' }, () => full.send('claude-native'))
   expect(full.sent[0]?.url).toBe('http://127.0.0.1:11434/v1/messages')
   expect(bodyOf(full.sent[0]).model).toBe('ollama-model')
 
@@ -845,6 +1007,20 @@ test('a routed subagent compacts its own transcript on its captured model', asyn
   expect(f.sent[1]?.url).toBe('https://api.anthropic.com/v1/messages')
 })
 
+test('overlapping compactions require an owner before routing a transcript', async () => {
+  const f = fixture('subagent')
+  const agentId = `${f.id}-worker`
+  await f.run(agentId, agentId)
+  await compact(f, { trigger: 'manual' }, async () => {
+    const { fetched } = await compact(f, { trigger: 'auto', agentId }, () =>
+      executionFetch(f.engine, compactionRequest(f.request('claude-native')), f.transport))
+    expect(fetched?.deny).toContain('compaction')
+    return ok
+  })
+  expect(f.sent).toHaveLength(1)
+  await f.finish(agentId, agentId)
+})
+
 test('a failed Ollama call does not forward a literal default alias in a native side request', async () => {
   const f = fixture()
   const next = Object.assign(async (e: FetchInput) => { f.sent.push(e); return { value: { ...ok.value, status: 503, ok: false } } }, { signal: f.controller.signal, origin: { plugin: 'engine', tier: 'core' } }) as unknown as FetchNext
@@ -876,17 +1052,17 @@ test('returning from Full to a native model keeps prior Ollama history safe for 
   f.stored.set(`preferences:${f.id}`, { version: 1, value: { ...f.preferences, enabled: false } })
   await f.step(`${f.id}-native`, 'claude-selected', async model => {
     expect(model).toBe('claude-selected')
-    const request = f.request(model)
-    const body = bodyOf(request)
-    body.messages.push({ role: 'assistant', content: [{ type: 'thinking', thinking: 'unfinished' }] }, { role: 'user', content: 'continue' })
-    body.messages.push({ role: 'assistant', content: [{ type: 'thinking', thinking: 'unsigned' }, { type: 'text', text: 'prior answer' }] })
-    await executionFetch(f.engine, { ...request, init: { ...request.init, body: JSON.stringify(body) } }, f.transport)
+    Object.assign(f.engine.session, { messages: async () => [
+      { role: 'user', content: 'hello' },
+      { role: 'assistant', content: [{ type: 'thinking', thinking: 'unsigned' }, { type: 'text', text: 'prior answer' }] },
+    ] })
+    await f.continueWith(model)
   })
   expect(f.sent[1]?.url).toBe('https://api.anthropic.com/v1/messages')
   const body = bodyOf(f.sent[1])
   expect(body.model).toBe('claude-selected')
-  expect(body.messages).toHaveLength(3)
-  expect(body.messages[2].content).toEqual([{ type: 'text', text: 'prior answer' }])
+  expect(body.thread).toEqual({ type: 'create' })
+  expect(body.messages.map((m: { content: unknown }) => m.content)).toEqual(['hello', [{ type: 'text', text: 'prior answer' }], 'next'])
 })
 
 test('Full sends the main request and parallel native Haiku agents to the selected Ollama model', async () => {
@@ -1134,7 +1310,8 @@ test('a host denial is preserved and cannot trigger a native or Ollama retry', a
 })
 
 test('unsupported threaded requests and malformed bodies never leak to native inference', async () => {
-  for (const body of ['{broken', JSON.stringify({ model: 'ollama-model', thread: { type: 'unknown' }, messages: [{ role: 'user', content: 'next' }] })]) {
+  for (const body of ['{broken', 'null', '{"tools":{}}', '{"tools":[null]}', '{"thread":null}', '{"messages":{}}', '{"system":[null]}',
+    JSON.stringify({ model: 'ollama-model', thread: { type: 'unknown' }, messages: [{ role: 'user', content: 'next' }] })]) {
     const f = fixture()
     await f.step(f.id, 'claude-original', async model => {
       const request = f.request(model)

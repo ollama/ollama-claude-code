@@ -128,14 +128,14 @@ function sync($: EngineInterface): Promise<void> {
   return operation
 }
 
-export async function captureWindow($: EngineInterface, run: object, connection: Connection, model: string): Promise<OllamaModel | Error | undefined> {
+export async function captureWindow($: EngineInterface, run: { worker?: boolean }, connection: Connection, model: string): Promise<OllamaModel | Error | undefined> {
   const captured = generation
   const version = revision
   const { window, info } = await lookupWindow($, connection, model)
   if (captured !== generation || released.has(run)) return
   // A new allocation supersedes the startup value for this selection. Runs
   // already in progress keep their own captured limits until they finish.
-  if (version === revision && configured?.endpoint === connection.base && configured.model === model) configured = window
+  if (version === revision && configured && !run.worker) configured = window
   if (window.effective) active.set(run, window.effective)
   await sync($)
   return info

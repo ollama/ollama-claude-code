@@ -22,6 +22,8 @@ Use `/ollama model` to choose the Ollama model. Claude's `/model` picker control
 
 In **Full**, the Ollama bar shows the conversation model and its effort when available. In **Subagents**, the bar shows the native Claude model. Claude Code displays its own effort.
 
+The bar counts active subagents once Ollama accepts their first request. It shows their model when it differs from the conversation model, for example **3 subagents · DeepSeek v4.1 Flash**. The count disappears when the last subagent finishes.
+
 | Mode | Conversation | Subagents |
 |---|---|---|
 | **Full** | Selected Ollama model | Selected Ollama model |
@@ -38,7 +40,7 @@ Use `/ollama model` to browse local and cloud models. In Claude Desktop, opening
 
 Choosing a model in the picker or with `/ollama model MODEL` checks it with Ollama, even when routing is **Off**. If the model is missing, unreachable, or lacks tool support, your chat and new-chat defaults keep their previous settings.
 
-The mod keeps system prompts, tool definitions, and conversation history in memory only. Claude Code manages its own transcripts. If Claude Code resumes a chat with only a partial request after the mod reloads, the mod stops before sending it to either provider. Start a new chat to continue with Ollama.
+The mod keeps system prompts, tool definitions, and conversation history in memory only. Claude Code manages its own transcripts. After a reload, the mod can rebuild a request from the current chat when Claude Code supplies the system prompt and tools. A running subagent can resume when its tool results match its own transcript and its model and Ollama address are unchanged. If context is missing, the mod stops before forwarding the request to either provider. Retry the message or rerun the affected subagent.
 
 The settings panel shows the Ollama model and its supported effort options. The mode selector stays in the Ollama bar while settings are open. Select the X to close the panel. Errors remain visible when settings are closed.
 

@@ -76,14 +76,6 @@ type Body = {
   messages?: Message[]
 }
 
-// A continuation usually omits the system prompt and tools. ToolSearch can
-// supply an updated tool list, which replaces the cached list. Ollama keeps
-// no thread, so rebuild the history with the reply and incoming messages.
-export function wholeRequest(before: Body, request: Body, reply: Message): Body {
-  return { ...request, system: before.system, tools: request.tools ?? before.tools, thread: undefined,
-    messages: [...(before.messages ?? []), reply, ...(request.messages ?? [])] }
-}
-
 export function toolResultsMatch(reply: Message, added: Message[]): boolean {
   const calls = Array.isArray(reply.content) ? reply.content.filter(block => block.type === 'tool_use').map(block => block.id) : []
   const results = added.flatMap(message => message.role === 'user' && Array.isArray(message.content)
