@@ -921,33 +921,34 @@ test('an accepted stream blocks same-step native retries but allows the next too
   expect(f.sent[3]?.url).toBe('http://127.0.0.1:11434/v1/messages')
 })
 
-test('Off keeps native accepted-response retry behavior unchanged', async () => {
-  const f = fixture()
-  f.stored.set(`preferences:${f.id}`, { version: 1, value: { ...f.preferences, enabled: false } })
-  const next = Object.assign(async (e: FetchInput) => { f.sent.push(e); return { value: { ...ok.value, isStreaming: true as const } } }, { signal: f.controller.signal, origin: { plugin: 'engine', tier: 'core' } }) as unknown as FetchNext
-  await f.step(f.id, 'claude-original', async model => {
-    await executionFetch(f.engine, f.request(model), next)
-    const retry = await executionFetch(f.engine, f.request(model), next)
-    expect('deny' in retry).toBe(false)
-  })
-  expect(f.sent).toHaveLength(2)
-  expect(f.sent.every(request => request.url === 'https://api.anthropic.com/v1/messages')).toBe(true)
+test('Off passes Claude requests and retries through untouched, including native tools and side requests', async () => {
+  const f = fixture('full', true)
+  f.preferences.enabled = false
+  for (const model of ['claude-original', 'custom-provider']) {
+    const original = f.request(model)
+    const body = { model, messages: [{ role: 'assistant', content: [{ type: 'thinking' }] }],
+      tools: [{ type: 'web_search_20250305', allowed_domains: [] }] }
+    const input = { ...original, init: { ...original.init, body: JSON.stringify(body) } }
+    const send = async () => {
+      expect(await executionFetch(f.engine, input, f.transport)).toBe(ok)
+      expect(f.sent.at(-1)).toBe(input)
+    }
+    await f.step(model, model, async () => { await send(); await send() })
+    await f.finish(model)
+    await send()
+  }
+  expect(f.writes).toEqual([])
 })
 
-test('an older Ollama picker selection cannot reach Claude after routing is switched off', async () => {
+test('stale Ollama selections and unresolved aliases cannot reach Claude', async () => {
   const f = fixture()
   f.preferences.enabled = false
-  await f.step(f.id, f.preferences.model, async model => {
-    expect((await f.send(model)).deny).toContain('/model')
-  })
-  expect(f.sent).toHaveLength(0)
-})
-
-test('an untracked Ollama request is denied without reporting a failed chat turn', async () => {
-  const f = fixture('full', true)
-  const result = await executionFetch(f.engine, f.request('ollama-model'), f.transport)
-  expect(result.deny).toBeDefined()
-  expect(f.sent).toHaveLength(0)
+  for (const name of [f.preferences.model, 'default']) {
+    await f.step(name, name, async model => { expect((await f.send(model)).deny).toContain('/model') })
+    await f.finish(name)
+  }
+  expect((await f.send(f.preferences.model)).deny).toContain('outside an active inference step')
+  expect(f.sent).toEqual([])
   expect(f.logs.filter(log => log.to === 'transcript')).toEqual([])
 })
 
@@ -1067,15 +1068,6 @@ test('a failed Ollama call does not forward a literal default alias in a native 
   const auxiliary = await executionFetch(f.engine, { ...request, init: { ...request.init, headers: { ...request.init?.headers, 'anthropic-beta': 'auto-mode-classifier-2026' } } }, next)
   expect(auxiliary.deny).toContain('/model')
   expect(f.sent).toHaveLength(1)
-})
-
-test('a native conversation request that still names the default alias is refused', async () => {
-  const f = fixture()
-  f.stored.set(`preferences:${f.id}`, { version: 1, value: { ...f.preferences, enabled: false } })
-  await f.step(f.id, 'default', async model => {
-    expect((await f.send(model)).deny).toContain('Choose a Claude model with /model')
-  })
-  expect(f.sent).toEqual([])
 })
 
 test('returning from Full rebuilds only the first Claude request, even across reloads', async () => {

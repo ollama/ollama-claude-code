@@ -31,6 +31,7 @@ type Run = {
   worker?: boolean
   previousWorker?: WorkerRoute
   ollamaThread?: boolean
+  passthrough?: boolean
   request?: 'pending' | 'accepted'
   requestId?: string
   routing?: 'confirmed' | 'missed'
@@ -130,7 +131,8 @@ async function remember($: EngineInterface, run: Run, loop: string, body: Body):
   if (run.retired) return
   const key = historyKey(run.sessionId, loop)
   const ollama = Boolean(run.model)
-  history.set(key, ollama ? { request: body, ollama, turnId: run.turnId, rows: [] } : templateOnly(body))
+  if (run.passthrough) history.delete(key)
+  else history.set(key, ollama ? { request: body, ollama, turnId: run.turnId, rows: [] } : templateOnly(body))
   // Only the provider of the last main reply needs to survive a hot reload.
   if (loop !== MAIN || ollama === Boolean(run.ollamaThread)) return
   run.ollamaThread = ollama
@@ -159,7 +161,8 @@ async function snapshot($: EngineInterface, stepModel: string, worker: boolean, 
   const effort = worker ? view.preferences.subagentEffort : view.preferences.fullEffort
   const run: Run = {
     sessionId, stepModel, model, effort, worker,
-    ollamaThread: view.ollamaThread,
+    passthrough: mode === 'off',
+    ollamaThread: !worker && (history.get(historyKey(sessionId, MAIN))?.ollama ?? view.ollamaThread),
     previousWorker: agentId ? view.workers?.find(w => w.agentId === agentId) : undefined,
     previousConnectionIssue: view.connectionIssue,
     previousWarningTurn: view.routingWarning?.turnId, noticeRevision,
@@ -414,11 +417,29 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
   const compacting = tagged || !!summary
   const run = compacting ? summary : inFlight.get(loop)
   if (run?.retired || next.signal.aborted) return { deny: 'Request cancelled.' }
+  const ambiguous = !agent && (compacting ? compactions.size > 1 : !run && compactions.size > 0)
+  if (ambiguous && [...compactions.values()].some(r => r.model || r.failure)) {
+    return { deny: 'Cannot match this compaction to one conversation. Retry when the other compaction finishes.' }
+  }
+  const idle = !run ? await readView($).catch(() => undefined) : undefined
+  const passthrough = run ? run.passthrough && !run.previousWorker && !run.ollamaThread
+    : idle?.preferences.enabled === false && !idle.ollamaThread && !idle.workers?.length && !!loop
+  // Ordinary Claude turns never need to parse, rewrite or retain a request.
+  if (passthrough && run?.stepModel.startsWith('claude-')) return next(e)
   const body = messageBody(e.init.body)
   if (!body) {
     if (run?.failure) return { deny: run.failure }
     return run?.model ? fail($, run, 'preparation', 'The request body is invalid.') : next(e)
   }
+
+  // Protect stale Ollama picker entries even outside a routed step.
+  if (!run?.model && !run?.failure && body.model && !body.model.startsWith('claude-')) {
+    if (body.model === 'default') return { deny: CHOOSE_NATIVE }
+    if (await isOllamaModel($, body.model).catch(() => true)) {
+      return { deny: !run ? OUTSIDE_STEP : compacting ? 'Ollama routing is off. ' + CHOOSE_NATIVE : CHOOSE_NATIVE }
+    }
+  }
+  if (passthrough) return next(e)
 
   // WebSearch includes empty lists that the native API rejects.
   const tools = body.tools ?? []
@@ -439,21 +460,13 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
     (!body.thread && tools.length > 0 && tools.every(tool => tool.input_schema === undefined))
   if (!tagged && side) return nativeRequest(e, next, body, changed)
 
-  const ambiguous = !agent && (compacting ? compactions.size > 1 : !run && compactions.size > 0)
-  if (ambiguous && [...compactions.values()].some(r => r.model || r.failure)) {
-    return { deny: 'Cannot match this compaction to one conversation. Retry when the other compaction finishes.' }
-  }
   if (!run) {
-    if (agent) {
-      const state = await readView($).catch(() => undefined)
-      if (!state || state.workers?.some(w => w.agentId === agent)) {
-        return { deny: 'Cannot verify the subagent’s Ollama settings after a reload. Rerun this subagent.' }
-      }
+    if (agent && (!idle || idle.workers?.some(w => w.agentId === agent))) {
+      return { deny: 'Cannot verify the subagent’s Ollama settings after a reload. Rerun this subagent.' }
     }
     if (!loop && [...inFlight.values()].some(r => r.forked && (r.model || r.failure))) {
       return { deny: 'Cannot match this request to one subagent. Rerun the affected subagents separately.' }
     }
-    if (body.model && await isOllamaModel($, body.model).catch(() => true)) return { deny: OUTSIDE_STEP }
     return nativeRequest(e, next, body, changed)
   }
 
@@ -470,14 +483,10 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
     return run.model ? fail($, run, 'routing', 'The conversation request did not match the active Claude Code step.') : next(e)
   }
 
-  if (!run.model && body.model && !body.model.startsWith('claude-') && await isOllamaModel($, body.model).catch(() => true)) {
-    return { deny: compacting ? 'Ollama routing is off. ' + CHOOSE_NATIVE : CHOOSE_NATIVE }
-  }
   if (run.model && !compacting) run.request = 'pending'
   // Claude can continue its own thread with just a message delta. Only an
   // Ollama reply leaves it with a previous_message_id it cannot resolve.
-  const restart = !run.model && !run.worker && !compacting && body.thread?.type === 'continue' &&
-    (history.get(historyKey(run.sessionId, loop))?.ollama ?? run.ollamaThread)
+  const restart = !run.model && run.ollamaThread && !compacting && body.thread?.type === 'continue'
   let whole = body
   if (body.thread && body.thread.type !== 'create' && (run.model || restart)) {
     if (compacting || body.thread.type !== 'continue') return fail($, run, 'history', 'This conversation continuation is not supported.')
