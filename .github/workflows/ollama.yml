@@ -4,6 +4,7 @@ on:
   pull_request:
     types: [opened, reopened, ready_for_review, synchronize]
 
+# The action reads diffs through the pull requests API and skips forks, bots, and drafts.
 permissions:
   pull-requests: write
 
