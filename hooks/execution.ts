@@ -47,8 +47,7 @@ const agents = new Map<string, Run>()
 const inFlight = new Map<string, Run>()
 const compactions = new Map<string, Run>()
 const history = new Map<string, HistoryEntry>()
-const noticeRevisions = new Map<string, number>()
-let noticeSequence = 0
+let noticeRevision = 0
 const MAIN = 'main'
 const OUTSIDE_STEP = 'Claude Code requested an Ollama model outside an active inference step.'
 const CHOOSE_NATIVE = 'Choose a Claude model with /model for native requests.'
@@ -114,7 +113,6 @@ function historyKey(sessionId: string, loop: string): string {
 // running, so release the old chat here. Active workers finish independently.
 export function forgetChat(sessionId: string): void {
   history.delete(historyKey(sessionId, MAIN))
-  noticeRevisions.delete(sessionId)
   // A session can end before turn.complete. Keep an in-flight step's guard
   // until its finally block, but release its transcript immediately.
   for (const [turnId, run] of turns) {
@@ -159,13 +157,12 @@ async function snapshot($: EngineInterface, stepModel: string, worker: boolean, 
   if (mode === 'choose') return { sessionId, stepModel, worker, model: '', failure: CHOOSE_MODE }
   const model = worker ? workerModel : main
   const effort = worker ? view.preferences.subagentEffort : view.preferences.fullEffort
-  if (!noticeRevisions.has(sessionId)) noticeRevisions.set(sessionId, ++noticeSequence)
   const run: Run = {
     sessionId, stepModel, model, effort, worker,
     ollamaThread: view.ollamaThread,
     previousWorker: agentId ? view.workers?.find(w => w.agentId === agentId) : undefined,
     previousConnectionIssue: view.connectionIssue,
-    previousWarningTurn: view.routingWarning?.turnId, noticeRevision: noticeRevisions.get(sessionId),
+    previousWarningTurn: view.routingWarning?.turnId, noticeRevision,
   }
   if (model) {
     try {
@@ -183,7 +180,7 @@ async function snapshot($: EngineInterface, stepModel: string, worker: boolean, 
   return run
 }
 
-export async function executionSpawn($: Parameters<Hook<'agent.spawn'>>[0], e: Parameters<Hook<'agent.spawn'>>[1], next: Parameters<Hook<'agent.spawn'>>[2]) {
+export async function executionSpawn($: EngineInterface, e: Parameters<Hook<'agent.spawn'>>[1], next: Parameters<Hook<'agent.spawn'>>[2]) {
   // An active worker keeps its snapshot. A completed worker's next invocation
   // captures settings again, even when the host reuses its agent id.
   if (e.resume && agents.has(e.resume.agentId)) return next(e)
@@ -201,18 +198,6 @@ export async function executionSpawn($: Parameters<Hook<'agent.spawn'>>[0], e: P
   }
   else await releaseWindow($, run).catch(() => undefined)
   return started
-}
-
-async function adoptWorker($: EngineInterface, agentId: string, stepModel: string): Promise<Run> {
-  const run = await snapshot($, stepModel, true, agentId)
-  run.forked = true
-  const existing = agents.get(agentId)
-  if (existing) {
-    await releaseWindow($, run).catch(() => undefined)
-    return existing
-  }
-  agents.set(agentId, run)
-  return run
 }
 
 export const recordResponse: Hook<'session.append'> = async ($, e, next) => {
@@ -236,23 +221,27 @@ export const recordResponse: Hook<'session.append'> = async ($, e, next) => {
   return result
 }
 
-export async function* executionStep($: Parameters<Hook<'turn.step'>>[0], e: Parameters<Hook<'turn.step'>>[1], next: Parameters<Hook<'turn.step'>>[2]) {
+export async function* executionStep($: EngineInterface, e: Parameters<Hook<'turn.step'>>[1], next: Parameters<Hook<'turn.step'>>[2]) {
   const loop = e.agentId ?? MAIN
-  let run = e.agentId ? agents.get(e.agentId) : turns.get(e.turnId)
-  if (!run) {
-    if (e.agentId) run = await adoptWorker($, e.agentId, e.model)
-    else {
-      const owner = await $.session.id()
-      noticeRevisions.set(owner, ++noticeSequence)
-      run = await snapshot($, e.model, false)
-      turns.set(e.turnId, run)
+  const runs = e.agentId ? agents : turns
+  const id = e.agentId ?? e.turnId
+  let run = runs.get(id)
+  if (!run || run.failure && run.turnId && run.turnId !== e.turnId) {
+    if (!e.agentId) noticeRevision++
+    const fresh = await snapshot($, e.model, !!e.agentId, e.agentId)
+    // A spawn or another step may have captured this worker during the lookup.
+    const existing = runs.get(id)
+    if (existing && existing !== run) {
+      await releaseWindow($, fresh).catch(() => undefined)
+      run = existing
+    } else {
+      fresh.forked = run ? run.forked : !!e.agentId
+      fresh.workflow = run?.workflow
+      fresh.resolvedModel = run?.resolvedModel
+      runs.set(id, fresh)
+      if (run) await releaseWindow($, run).catch(() => undefined)
+      run = fresh
     }
-  } else if (e.agentId && run.failure && run.turnId && run.turnId !== e.turnId) {
-    // A resumed worker gets fresh settings after a failed turn.
-    const stale = run
-    run = Object.assign(await snapshot($, e.model, true), { workflow: stale.workflow, forked: stale.forked, resolvedModel: stale.resolvedModel })
-    agents.set(e.agentId, run)
-    await releaseWindow($, stale).catch(() => undefined)
   }
   if (run.turnId !== e.turnId) run.routing = undefined
   if (run.previousWorker?.turnId !== e.turnId) run.previousWorker = undefined
@@ -279,7 +268,7 @@ export async function* executionStep($: Parameters<Hook<'turn.step'>>[0], e: Par
   }
 }
 
-export async function executionCompact($: Parameters<Hook<'session.compact'>>[0], e: Parameters<Hook<'session.compact'>>[1], next: Parameters<Hook<'session.compact'>>[2]) {
+export async function executionCompact($: EngineInterface, e: Parameters<Hook<'session.compact'>>[1], next: Parameters<Hook<'session.compact'>>[2]) {
   const loop = e.agentId ?? MAIN
   if (compactions.has(loop)) return next(e)
   const owner = e.agentId ? agents.get(e.agentId) : inFlight.get(loop)
@@ -297,7 +286,7 @@ export async function executionCompact($: Parameters<Hook<'session.compact'>>[0]
     return result
   } finally {
     if (compactions.get(loop) === run) compactions.delete(loop)
-    if (!owner) await releaseWindow($, run).catch(() => undefined)
+    if (!owner && run.connection) await releaseWindow($, run).catch(() => undefined)
   }
 }
 
@@ -306,7 +295,7 @@ async function updateRoutingWarning($: EngineInterface, run: Run, current: () =>
   if (!model || !turnId || run.failure || !routing || (routing === 'confirmed' && !previousWarningTurn)) return
   await updateView($, state => {
     const selected = route(state.preferences)
-    if (!current() || state.owner !== run.sessionId || noticeRevisions.get(run.sessionId) !== run.noticeRevision ||
+    if (!current() || state.owner !== run.sessionId || noticeRevision !== run.noticeRevision ||
         (state.endpoint && state.endpoint !== run.connection?.base) ||
         (run.worker ? selected.worker : selected.main) !== model) return state
     // A successful turn can clear only the warning it saw when it started.
@@ -316,9 +305,11 @@ async function updateRoutingWarning($: EngineInterface, run: Run, current: () =>
   }).catch(() => undefined)
 }
 
-export async function executionComplete($: Parameters<Hook<'turn.complete'>>[0], e: Parameters<Hook<'turn.complete'>>[1], next: Parameters<Hook<'turn.complete'>>[2]) {
+export async function executionComplete($: EngineInterface, e: Parameters<Hook<'turn.complete'>>[1], next: Parameters<Hook<'turn.complete'>>[2]) {
   const agent = e.agentId
-  const run = agent ? agents.get(agent) : turns.get(e.turnId)
+  const runs = agent ? agents : turns
+  const id = agent ?? e.turnId
+  const run = runs.get(id)
   // The host can reuse an agent ID before delivering a previous completion.
   // Check again after callbacks that may have started the replacement turn.
   if (!run) {
@@ -329,7 +320,7 @@ export async function executionComplete($: Parameters<Hook<'turn.complete'>>[0],
   // An agent can be cancelled before its first step supplies a turn ID.
   run.turnId ??= e.turnId
   if (run.turnId !== e.turnId) return next(e)
-  const current = () => run.turnId === e.turnId && (agent ? agents.get(agent) : turns.get(e.turnId)) === run
+  const current = () => run.turnId === e.turnId && runs.get(id) === run
   let completed = false
   try {
     if (run.model && !run.failure && !e.isAborted) {
@@ -341,31 +332,28 @@ export async function executionComplete($: Parameters<Hook<'turn.complete'>>[0],
     if (e.reason === 'answer' && !e.isAborted && current()) await updateRoutingWarning($, run, current)
     return result
   } finally {
-    if (agent && current()) {
-      // A late HTTP response must not restore this worker's discarded history.
+    if (current()) {
       run.retired = true
-      agents.delete(agent)
-      if (inFlight.get(agent) === run) inFlight.delete(agent)
-      history.delete(historyKey(run.sessionId, agent))
-      await updateWorker($, agent, e.turnId)
-      await releaseWindow($, run).catch(() => undefined)
-    } else if (!agent && current()) {
-      run.retired = true
-      const entry = history.get(historyKey(run.sessionId, MAIN))
-      if (entry?.turnId === e.turnId) {
+      runs.delete(id)
+      const loop = agent ?? MAIN
+      if (inFlight.get(loop) === run) inFlight.delete(loop)
+      const key = historyKey(run.sessionId, loop)
+      const entry = history.get(key)
+      if (agent) {
+        history.delete(key)
+        await updateWorker($, agent, e.turnId)
+      } else if (entry?.turnId === e.turnId) {
         entry.rows = undefined
         entry.turnId = undefined
         if (!completed || e.reason !== 'answer' || e.isAborted || run.request !== 'accepted' || run.failure) {
-          history.set(historyKey(run.sessionId, MAIN), templateOnly(entry.request, entry.ollama))
+          history.set(key, templateOnly(entry.request, entry.ollama))
         } else if (!entry.replyUuid) {
           const rows = await $.session.messages({ last: 1 }).catch(() => undefined)
           const reply = Array.isArray(rows) ? rows.at(-1) : undefined
           if (reply?.role === 'assistant') entry.replyUuid = reply.uuid
         }
       }
-      if (current()) turns.delete(e.turnId)
-      if (inFlight.get(MAIN) === run) inFlight.delete(MAIN)
-      await releaseWindow($, run).catch(() => undefined)
+      if (run.connection) await releaseWindow($, run).catch(() => undefined)
     }
   }
 }
