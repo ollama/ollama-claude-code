@@ -20,6 +20,10 @@ let refreshVersion = 0
 let selectionVersion = 0
 let refreshedSession = ''
 
+async function desktopSession($: EngineInterface): Promise<boolean> {
+  return await $.env.get('CLAUDE_CODE_ENTRYPOINT') === 'claude-desktop' || (await $.session.surfaces()).includes('desktop')
+}
+
 // A model confirmed by /api/show can be missing from /api/tags.
 function pickerRows(current: ViewState, models: OllamaModel[]): OllamaModel[] {
   const { modelWindow, preferences, endpoint } = current
@@ -68,11 +72,10 @@ async function refresh($: EngineInterface, reason: 'session' | 'picker' | 'endpo
   }
 }
 
-async function openSettings($: EngineInterface, picker = false) {
-  await updateView($, current => ({ ...current, settingsOpen: true, openMenu: picker ? { key: 'model' } : null }))
-  if (picker) void refresh($, 'picker').catch(() => undefined)
-  // Subagents has no idle model lookup. Load the selected model's effort
-  // options when the user opens settings, without fetching the whole list.
+async function openSettings($: EngineInterface, view: 'desktop' | 'settings' | 'model') {
+  await updateView($, current => ({ ...current, settingsOpen: true, openMenu: view === 'model' ? { key: 'model' } : null }))
+  if (view !== 'settings') void refresh($, 'picker').catch(() => undefined)
+  // Subagents waits until settings open to look up the selected model's effort options.
   const { owner, preferences, modelWindow, endpoint } = await readView($)
   if (preferences.enabled && preferences.mode === 'subagent' &&
       (modelWindow?.model !== preferences.model || modelWindow.endpoint !== endpoint)) {
@@ -225,7 +228,7 @@ export const register: Register = on => {
     try {
       const [command, ...rest] = e.args.trim().split(/\s+/)
       if (!command || (command === 'model' && !rest.length)) {
-        await openSettings($, command === 'model')
+        await openSettings($, await desktopSession($) ? 'desktop' : command === 'model' ? 'model' : 'settings')
         return {}
       }
       let preferences: Preferences
@@ -296,7 +299,7 @@ export const register: Register = on => {
       setEffort: value => change($, state.preferences.mode === 'full' ? 'fullEffort' : 'subagentEffort', value, owner),
       toggleSettings: async () => {
         if (await $.session.id() !== owner) return
-        if (!state.settingsOpen) return openSettings($)
+        if (!state.settingsOpen) return openSettings($, e.surface === 'desktop' ? 'desktop' : 'settings')
         await updateView($, current => ({ ...current, settingsOpen: false, openMenu: null }))
       },
       setOpenMenu: async openMenu => {

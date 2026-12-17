@@ -32,7 +32,7 @@ export function canonicalModel(name: string): string {
 
 export function modelLabel(model: Pick<OllamaModel, 'name' | 'isCloud'>): string {
   const label = displayName(model.name, model.name.endsWith(':latest-cloud'))
-  return `${label}${model.isCloud ? ' · Cloud' : ''}${recommendation(model.name) < 2 ? ' · Recommended' : ''}`
+  return model.isCloud ? `${label} Cloud` : label
 }
 
 function recommendation(name: string): number {

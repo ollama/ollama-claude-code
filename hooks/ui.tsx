@@ -20,6 +20,8 @@ type UIActions = {
 // Desktop measures box widths in character cells. This matches its 28 px control height.
 const settingsButtonColumns = 3.75
 const chevronSize = 14
+const selectLimit = 64
+const searchModels = ':search'
 
 const effortLabels: Record<Thinking, string> = {
   off: 'Off', on: 'On', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra', max: 'Max',
@@ -61,16 +63,6 @@ export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>
   const effort = preferences.mode === 'full' ? preferences.fullEffort : preferences.subagentEffort
   const selected = state.models.find(one => one.name === model)
   const window = state.modelWindow?.model === model && state.modelWindow.endpoint === state.endpoint ? state.modelWindow : undefined
-  function modelOptions() {
-    const rows = state.openMenu?.key === 'model' ? modelChoices(state.models, model) : selected ? [selected] : []
-    const options = rows.map(one => ({ value: one.name, label: modelLabel(one) }))
-    if (!model) options.unshift({ value: '', label: 'Choose model' })
-    else if (!selected) {
-      const checked = window || state.connectionIssue || state.models.length
-      options.unshift({ value: model, label: checked ? `${model} (unavailable)` : model })
-    }
-    return options
-  }
   const efforts = selected?.efforts ?? []
   const currentEffort = effort && efforts.includes(effort) ? effort : selected?.defaultEffort
   const isTerminal = e.surface === 'terminal'
@@ -120,6 +112,26 @@ export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>
   const summary = preferences.enabled ? displayName(native && modelId === 'default' ? '' : modelId) : ''
   const notice = state.notice || (preferences.enabled || state.settingsOpen ? state.connectionIssue : undefined)
   const warning = state.routingWarning
+  function modelControl(label?: string) {
+    const searchable = !isDesktop || openRow === 'model'
+    const rows = isDesktop || openRow === 'model' ? modelChoices(state.models, model) : selected ? [selected] : []
+    // Desktop rejects the entire bar if a Select has more than 64 options.
+    const limit = selectLimit - (selected ? 0 : 1)
+    const overflow = !searchable && rows.length > limit
+    if (overflow) {
+      rows.length = limit - 1
+      if (selected && !rows.includes(selected)) rows[rows.length - 1] = selected
+    }
+    const options = rows.map(one => ({ value: one.name, label: modelLabel(one) }))
+    if (!model) options.unshift({ value: '', label: 'Choose model' })
+    else if (!selected) {
+      const checked = window || state.connectionIssue || state.models.length
+      options.unshift({ value: model, label: checked ? `${model} (unavailable)` : model })
+    }
+    if (overflow) options.push({ value: searchModels, label: 'Search all models…' })
+    return picker({ key: 'model', label, value: model, options, searchable,
+      onSelect: value => overflow && value === searchModels ? actions.setOpenMenu({ key: 'model' }) : actions.setModel(value) })
+  }
   const mainEffort = native ? undefined : currentEffort
   const summaryEffort = mainEffort === 'on' || mainEffort === 'off'
     ? `Thinking ${mainEffort}` : mainEffort ? effortLabels[mainEffort] : undefined
@@ -154,8 +166,7 @@ export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>
       {notice ? <Text key="notice">{notice}</Text> : null}
       {state.settingsOpen ? (
         <Box key="settings-panel" flexDirection="column" paddingTop={isDesktop ? 'md' : undefined} rowGap={settingsGap}>
-          {!openRow || openRow === 'model' ? field('Model', label => picker({ key: 'model', label, value: model,
-            options: modelOptions(), searchable: true, onSelect: actions.setModel }), openRow === 'model') : null}
+          {!openRow || openRow === 'model' ? field('Model', modelControl, openRow === 'model') : null}
           {efforts.length > 0 && (!openRow || openRow === 'effort') ? field('Effort', label => picker({ key: 'effort', label, value: currentEffort ?? '',
             options: efforts.map(value => ({ value, label: effortLabels[value] })),
             onSelect: value => actions.setEffort(value === selected?.defaultEffort ? undefined : value as Thinking) })) : null}

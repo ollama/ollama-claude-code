@@ -34,13 +34,13 @@ An in-app branch inherits the current chat’s settings. When you run `claude --
 
 **Full** checks the selected model at startup. **Subagents** waits until you start a subagent or open Ollama settings. **Off** makes no Ollama requests at startup.
 
-Open `/ollama model` to browse and search local and cloud models. The picker shows the last list from memory and checks for changes in the background each time you open it. If Ollama is offline, the bar shows the error and keeps your selection. Reopen the picker to retry.
+Use `/ollama model` to browse local and cloud models. In Claude Desktop, opening Ollama settings refreshes the **Model** dropdown. If the list exceeds 64 options, choose **Search all models…** at the bottom of the dropdown. In the terminal, opening the searchable picker refreshes the list. If Ollama is offline, the bar shows the error and keeps your selection. Run `/ollama model` again to retry.
 
 Choosing a model in the picker or with `/ollama model MODEL` checks it with Ollama, even when routing is **Off**. If the model is missing, unreachable, or lacks tool support, your chat and new-chat defaults keep their previous settings.
 
 The mod keeps system prompts, tool definitions, and conversation history in memory only. Claude Code manages its own transcripts. If Claude Code resumes a chat with only a partial request after the mod reloads, the mod stops before sending it to either provider. Start a new chat to continue with Ollama.
 
-The settings panel shows the Ollama model and its supported effort options. The mode selector stays in the status bar while settings are open. Select the X to close the panel. Errors remain visible when settings are closed.
+The settings panel shows the Ollama model and its supported effort options. The mode selector stays in the Ollama bar while settings are open. Select the X to close the panel. Errors remain visible when settings are closed.
 
 Open **Advanced** for context length and the Ollama address. Context length defaults to **Auto**. It follows Ollama's running allocation, the model's configured context length or the cloud model's reported limit. When Ollama hasn't reported a size, the mod leaves the host limit alone. Choose a smaller limit under **Advanced** to cap the current model at this address. Select **Auto** to clear the override.
 
