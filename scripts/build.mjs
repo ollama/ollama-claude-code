@@ -19,6 +19,6 @@ if (process.argv.includes('--check')) process.exit(0)
 const target = 'dist/ollama'
 await rm(target, { recursive: true, force: true })
 await mkdir(`${target}/.claude-plugin`, { recursive: true })
-for (const path of ['hooks', 'types', 'README.md']) await cp(path, `${target}/${path}`, { recursive: true })
+for (const path of ['hooks', 'types', 'README.md', 'LICENSE']) await cp(path, `${target}/${path}`, { recursive: true })
 for (const path of ['plugin.json', 'marketplace.json']) await cp(`.claude-plugin/${path}`, `${target}/.claude-plugin/${path}`)
 if (validate) check('claude', ['plugin', 'validate', target, '--strict'])
