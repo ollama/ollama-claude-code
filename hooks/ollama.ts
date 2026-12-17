@@ -1,6 +1,6 @@
 import type { EngineInterface, HttpInit, HttpResponse } from 'claude-code'
 import type { OllamaModel, Thinking } from '../types'
-import { connectionAddress, parseShow, shortName, toOllamaBody, type Show } from './route'
+import { connectionAddress, parseShow, shortName, textOnlyMessages, toOllamaBody, type Show } from './route'
 import { CLOUD_CATALOG, isChatModel, isCloudModel, mergeModels, tagModels } from './catalog'
 
 export type Connection = Readonly<{ base: string; key: string }>
@@ -105,6 +105,7 @@ export async function prepareRequest(
   // Clear Claude's switch in this copy; the original remains intact for native requests.
   const request = {
     ...body,
+    messages: capabilities.vision ? body.messages : textOnlyMessages(body.messages),
     thinking: undefined,
     output_config: supportedEffort && !['on', 'off'].includes(supportedEffort) ? { effort: supportedEffort } : undefined,
   }

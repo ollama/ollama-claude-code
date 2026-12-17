@@ -1,7 +1,7 @@
 import type { EngineInterface, Register } from 'claude-code'
 import { forgetInheritedPreferences, inheritedPreferences, loadPreferences, savePreferences } from './settings'
 import type { OllamaModel, Preferences, ViewState } from '../types'
-import { getConnection, OllamaConnectionError, saveConnection } from './ollama'
+import { getConnection, OllamaConnectionError, saveConnection, showModel } from './ollama'
 import { cachedModels, loadModels } from './discovery'
 import {
   atEndpoint, CHOOSE_MODE, getPreferences, invalidatePreferences, notice, prepareBranch,
@@ -254,6 +254,11 @@ export const register: Register = on => {
     else if (userMessage) await getPreferences($).catch(() => undefined)
     const view = userMessage ? await readView($).catch(() => undefined) : undefined
     if (view?.needsMode) return { drop: CHOOSE_MODE }
+    // Check a new upload before Claude merges it with other messages in the transcript.
+    if (view?.preferences.enabled && view.preferences.mode === 'full' && e.attachments?.some(item => item.type === 'image')) {
+      const model = await getConnection($).then(connection => showModel($, connection, view.preferences.model)).catch(() => undefined)
+      if (model?.vision === false) return { drop: 'Choose a model with vision support to send an image.' }
+    }
     const result = await next(e)
     if (result.drop === undefined && userMessage) {
       if (view?.owner === owner && view.openMenu?.key === 'compact-mode') {

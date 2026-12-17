@@ -15,6 +15,7 @@ export type SavedPreferences = Omit<Preferences, 'model'> & { model: string | nu
 export type OllamaModel = {
   name: string
   isCloud: boolean
+  vision?: boolean
   contextLength: number
   maximumContext?: number
   parameterContext?: number

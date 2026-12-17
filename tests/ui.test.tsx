@@ -473,8 +473,9 @@ test('the bar warns only after a routed answer without an Ollama request', async
   await ui.unmount()
 })
 
-test('routing leaves the system prompt and user context unchanged in all modes', async ($, on) => {
+test('routing preserves prompt context and blocks image uploads only in text-only Full mode', async ($, on) => {
   const f = setup(on)
+  f.http(() => ({ value: { status: 200, ok: true, headers: {}, text: '{"capabilities":["tools"]}' } }))
   const base = { id: 'base', text: 'Host instructions', scope: 'shared' as const }
   const prompt = { model: 'claude-native', promptModel: 'claude-native', surfaces: [], outputStyle: null, traits: [] }
   on('prompt.compose', () => ({ sections: [base] }))
@@ -486,6 +487,8 @@ test('routing leaves the system prompt and user context unchanged in all modes',
     } })
     await $.prompt.submit({ text: 'hello', wait: false, origin: { kind: 'composer' }, context: ['Other context'] })
     expect(received.at(-1)).toEqual(['Other context'])
+    const upload = await $.prompt.submit({ text: 'image', attachments: [{ type: 'image' }], wait: false, origin: { kind: 'composer' } })
+    expect(upload.drop).toBe(mode === 'full' ? 'Choose a model with vision support to send an image.' : undefined)
     expect((await $.prompt.compose({ ...prompt, tools: ['Read'] })).sections).toEqual([base])
     expect((await $.prompt.compose({ ...prompt, tools: ['Agent'] })).sections).toEqual([base])
   }

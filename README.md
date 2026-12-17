@@ -40,6 +40,8 @@ Use `/ollama model` to browse local and cloud models. In Claude Desktop, opening
 
 Choosing a model in the picker or with `/ollama model MODEL` checks it with Ollama, even when routing is **Off**. If the model is missing, unreachable, or lacks tool support, your chat and new-chat defaults keep their previous settings.
 
+When you switch to a text-only model, the mod replaces earlier images and images from tools with text markers in the outgoing request. The originals stay in the chat. To send a new image, choose a model with vision support.
+
 The mod keeps system prompts, tool definitions, and conversation history in memory only. Claude Code manages its own transcripts. After a reload, the mod can rebuild a request from the current chat when Claude Code supplies the system prompt and tools. A running subagent can resume when its tool results match its own transcript and its model and Ollama address are unchanged. If context is missing, the mod stops before forwarding the request to either provider. Retry the message or rerun the affected subagent.
 
 The settings panel shows the Ollama model and its supported effort options. The mode selector stays in the Ollama bar while settings are open. Select the X to close the panel. Errors remain visible when settings are closed.

@@ -694,19 +694,40 @@ test('tool search updates the forwarded and cached tool definitions during conti
   expect(bodyOf(f.sent.at(-1)).tools).toEqual(loaded)
 })
 
-test('switching from Claude to Ollama keeps the tools and reads messages from the current transcript', async () => {
+test('switching from Claude to a text-only model keeps the transcript and replaces images only in the request', async () => {
   const f = fixture('subagent')
   await f.run()
   await f.finish(f.id)
   f.preferences.mode = 'full'
-  const transcript = [{ role: 'user', content: 'current branch' }, { role: 'assistant', content: 'answer' }]
+  const image = { type: 'image', source: { type: 'base64', data: 'original' } }
+  const text = { type: 'text', text: 'current branch' }
+  const tool = { type: 'tool_result', tool_use_id: 'read', content: [image, text] }
+  const transcript = [
+    { role: 'user', content: [text, image] },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'read', name: 'Read', input: {} }] },
+    { role: 'user', content: [tool] },
+    { role: 'assistant', content: 'answer' },
+  ]
+  const original = structuredClone(transcript)
   f.engine.session.messages = (async () => transcript) as unknown as typeof f.engine.session.messages
   await f.step(`${f.id}-full`, 'claude-native', async model => {
     expect(await f.continueWith(model)).toBe(ok)
   })
   expect(f.sent[1]?.url).toBe('http://127.0.0.1:11434/v1/messages')
   expect(bodyOf(f.sent[1]).tools).toEqual(bodyOf(f.sent[0]).tools)
-  expect(bodyOf(f.sent[1]).messages).toEqual([...transcript, { role: 'user', content: 'next' }])
+  const marker = { type: 'text', text: '[Image omitted because this model cannot read images.]' }
+  expect(bodyOf(f.sent[1]).messages).toEqual([
+    { role: 'user', content: [text, marker] }, transcript[1],
+    { role: 'user', content: [{ ...tool, content: [marker, text] }] }, transcript[3],
+    { role: 'user', content: 'next' },
+  ])
+  expect(transcript).toEqual(original)
+  await f.finish(`${f.id}-full`)
+  f.engine.http.fetch = async () => ({ ...ok.value, text: '{"capabilities":["tools","vision"]}' })
+  await f.step(`${f.id}-vision`, 'claude-native', async model => {
+    expect(await f.send(model, { messages: transcript })).toBe(ok)
+  })
+  expect(bodyOf(f.sent[2]).messages).toEqual(original)
 })
 
 test('chat and worker requests never write to files or the plugin store in any mode', async () => {

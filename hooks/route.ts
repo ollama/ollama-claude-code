@@ -48,7 +48,7 @@ function parseThinking(value: unknown): Thinking | undefined {
 // /api/show names the context length after the model's architecture, as in
 // `kimi-k3.context_length`. Its thinking.values hold the model's effort names,
 // and false and true where the model can turn thinking off and on.
-export function parseShow(show: Show): Pick<OllamaModel, 'contextLength' | 'parameterContext' | 'efforts' | 'defaultEffort'> {
+export function parseShow(show: Show): Pick<OllamaModel, 'vision' | 'contextLength' | 'parameterContext' | 'efforts' | 'defaultEffort'> {
   const info = show.model_info ?? {}
   const architecture = info['general.architecture']
   const lengths = Object.entries(info).filter(([key]) => key.endsWith('.context_length'))
@@ -59,6 +59,7 @@ export function parseShow(show: Show): Pick<OllamaModel, 'contextLength' | 'para
   const parameter = /^\s*num_ctx\s+(\d+)\s*$/m.exec(show.parameters ?? '')
   const parameterContext = parameter ? Number(parameter[1]) : undefined
   return {
+    vision: show.capabilities?.includes('vision'),
     contextLength: Number.isSafeInteger(length) && Number(length) > 0 ? Number(length) : 0,
     ...(parameterContext && Number.isSafeInteger(parameterContext) ? { parameterContext } : {}),
     efforts,
@@ -66,7 +67,17 @@ export function parseShow(show: Show): Pick<OllamaModel, 'contextLength' | 'para
   }
 }
 
-type Block = { type: string; text?: string; signature?: string; id?: string; tool_use_id?: string; input_schema?: unknown; allowed_domains?: string[]; blocked_domains?: string[] }
+type Block = {
+  type: string
+  text?: string
+  signature?: string
+  id?: string
+  tool_use_id?: string
+  content?: string | Block[]
+  input_schema?: unknown
+  allowed_domains?: string[]
+  blocked_domains?: string[]
+}
 type Message = { role: string; content: string | Block[] }
 type Body = {
   model?: string
@@ -90,6 +101,24 @@ export function matchingReply(rows: (Block[] | undefined)[], added: Message[]): 
   if (rows.includes(undefined) || added[0]?.role !== 'user') return undefined
   const reply = { role: 'assistant', content: rows.flatMap(row => row ?? []) }
   return reply.content.length && toolResultsMatch(reply, added) ? reply : undefined
+}
+
+function containsImage(block: Block): boolean {
+  return block.type === 'image' || (block.type === 'tool_result' && Array.isArray(block.content) && block.content.some(containsImage))
+}
+
+function textOnlyBlock(block: Block): Block {
+  if (block.type === 'image') return { type: 'text', text: '[Image omitted because this model cannot read images.]' }
+  if (block.type === 'tool_result' && Array.isArray(block.content)) return { ...block, content: block.content.map(textOnlyBlock) }
+  return block
+}
+
+// Only adapt the outgoing copy. A later switch to a vision model needs the originals.
+export function textOnlyMessages(messages: Message[] | undefined): Message[] | undefined {
+  return messages?.map(message => {
+    if (message.role !== 'user' || !Array.isArray(message.content) || !message.content.some(containsImage)) return message
+    return { ...message, content: message.content.map(textOnlyBlock) }
+  })
 }
 
 export function toOllamaBody(body: Body, model: string, thinking?: Thinking): string {
