@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import type { EngineInterface, HttpInit } from 'claude-code'
-import { discoverModels, getConnection, prepareRequest } from '../hooks/ollama'
+import { discoverModels, getConnection, OllamaRequestError, prepareRequest, showModel } from '../hooks/ollama'
 import { CLOUD_CATALOG, cloudModels } from '../hooks/catalog'
 
 type Sent = { url: string; init?: HttpInit }
@@ -38,6 +38,18 @@ test('request preparation builds fresh headers and never copies native credentia
   const custom = await prepareRequest(f.engine, body, 'model:cloud', undefined, { base: 'https://custom.example.org', key: 'must-not-send' })
   expect(custom.init.headers?.authorization).toBe(undefined)
   expect(custom.init.headers?.['x-api-key']).toBe(undefined)
+})
+
+test('model lookup errors retain only the status and validated request ID', async () => {
+  const { engine } = fixture()
+  engine.http.fetch = async () => ({
+    ok: false, status: 404, text: 'private server error', headers: { 'X-Request-ID': 'lookup-123', 'Set-Cookie': 'private' },
+  })
+  let failure: unknown
+  try { await showModel(engine, await getConnection(engine), 'missing') }
+  catch (error) { failure = error }
+  expect(failure instanceof OllamaRequestError).toBe(true)
+  expect({ ...failure as OllamaRequestError }).toEqual({ status: 404, requestId: 'lookup-123' })
 })
 
 test('non-tool and decision models are rejected before an inference request is prepared', async () => {

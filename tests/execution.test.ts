@@ -63,6 +63,11 @@ function fixture(mode: Preferences['mode'] = 'full', reporting = false) {
   return { id, engine, preferences, store, stored, controller, sent, transport, request, step, logs, setSessionId: (value: string) => { sessionId = value }, setSessionModel: (value: string) => { sessionModel = value } }
 }
 
+function expectFailureLog(f: ReturnType<typeof fixture>, requestId: string | null) {
+  const debug = f.logs.filter(log => log.to === 'debug')
+  expect(debug).toEqual([{ to: 'debug', text: `Ollama failure: ${JSON.stringify({ requestId })}` }])
+}
+
 test('Ollama totals combine completed main and subagent requests, include cached input, and exclude native fallback', async () => {
   const f = fixture('full', true)
   const usage = { model: 'ollama-model', input_tokens: 100, cache_read_input_tokens: 50, cache_creation_input_tokens: 25, output_tokens: 9 }
@@ -158,7 +163,7 @@ test('interrupted responses do not count as completed requests and missing usage
     })
   } catch (failure) { caught = failure }
   expect(caught).toBe(error)
-  expect(JSON.parse(f.logs.find(log => log.to === 'debug')!.text.replace('Ollama failure: ', ''))).toEqual({ requestId: 'interrupted-request', responseBody: null })
+  expectFailureLog(f, 'interrupted-request')
   expect((await readActivity(f.engine)).ollama).toBeUndefined()
   await f.step(`${f.id}-missing`, 'claude-native', async model => { await executionFetch(f.engine, f.request(model), f.transport) })
   expect((await readActivity(f.engine)).ollama).toEqual({ requests: 1, inputTokens: undefined, outputTokens: undefined })
@@ -1192,11 +1197,13 @@ test('parallel workers keep their model through tool-result and inline-system co
 })
 
 
-test('Ollama failures retain response bodies only in debug logs, with safe notices and no request data', async () => {
+test('Ollama failures log only the request ID and keep request and response data out of notices', async () => {
   for (const phase of ['connection', 'preparation', 'transport', 'response', 'restriction'] as const) {
     const f = fixture()
     if (phase === 'connection') f.stored.set('connection-v1', 123)
-    if (phase === 'preparation') f.engine.http.fetch = async () => ({ status: 429, ok: false, text: '{"error":"model lookup rate limit"}', headers: {} })
+    if (phase === 'preparation') f.engine.http.fetch = async () => ({
+      status: 429, ok: false, text: '{"error":"model lookup rate limit"}', headers: { 'X-Request-ID': 'lookup-123' },
+    })
     const next = Object.assign(async (e: FetchInput) => {
       f.sent.push(e)
       if (phase === 'transport') throw new Error('secret transport token')
@@ -1216,11 +1223,7 @@ test('Ollama failures retain response bodies only in debug logs, with safe notic
       }
     })
     expect(f.sent.length).toBe(phase === 'transport' || phase === 'response' ? 1 : 0)
-    const debug = f.logs.filter(log => log.to === 'debug')
-    expect(debug).toHaveLength(1)
-    const diagnostic = JSON.parse(debug[0]!.text.replace('Ollama failure: ', ''))
-    expect(diagnostic).toEqual({ requestId: null, responseBody: phase === 'preparation' ? '{"error":"model lookup rate limit"}'
-      : phase === 'response' ? '{"error":"inference rate limit"}' : null })
+    expectFailureLog(f, phase === 'preparation' ? 'lookup-123' : null)
     const visible = f.logs.filter(log => log.to === 'transcript')
     expect(visible).toHaveLength(1)
     expect(visible[0]!.text).toContain('Ollama request failed (ollama-model')
@@ -1230,13 +1233,17 @@ test('Ollama failures retain response bodies only in debug logs, with safe notic
   }
 })
 
-test('cloud error bodies redact credentials and stay out of denials and UI state', async () => {
+test('cloud failures never read the error body or log an echoed API key', async () => {
   for (const phase of ['preparation', 'response'] as const) {
     const f = fixture('full', true)
     f.stored.set('connection-v1', 'https://ollama.com')
     f.engine.env.get = async name => name === 'OLLAMA_API_KEY' ? 'cloud-key-123' : undefined
-    const errorBody = '{"error":"backend runner crashed","detail":"cloud-key-123","api_key":"another-key"}'
-    const response = { ...ok.value, ok: false, status: 500, text: errorBody }
+    let bodyReads = 0
+    const response = { ok: false, status: 500, headers: { 'X-Request-ID': 'req-cloud-key-123', 'Set-Cookie': 'session=private' },
+      get text() {
+        bodyReads++
+        return '{"error":"backend runner crashed","detail":"cloud-key-123","api_key":"another-key"}'
+      } }
     if (phase === 'preparation') f.engine.http.fetch = async () => response
     const next = Object.assign(async (e: FetchInput) => { f.sent.push(e); return { value: response } },
       { signal: f.controller.signal, origin: { plugin: 'engine', tier: 'core' } }) as unknown as FetchNext
@@ -1247,16 +1254,14 @@ test('cloud error bodies redact credentials and stay out of denials and UI state
       expect(await executionFetch(f.engine, f.request(model), next)).toEqual(result)
     })
     expect(f.sent).toHaveLength(phase === 'preparation' ? 0 : 1)
-    const debug = f.logs.filter(log => log.to === 'debug')
-    expect(debug).toHaveLength(1)
-    expect(JSON.parse(debug[0]!.text.replace('Ollama failure: ', '')).responseBody).toBe('{"error":"backend runner crashed","detail":"[REDACTED]","api_key":"[REDACTED]"}')
-    expect(f.logs.some(log => /cloud-key-123|another-key/.test(log.text))).toBe(false)
-    expect(f.logs.filter(log => log.to === 'transcript').some(log => log.text.includes('backend runner crashed'))).toBe(false)
+    expect(bodyReads).toBe(0)
+    expectFailureLog(f, null)
+    expect(f.logs.some(log => /cloud-key-123|another-key|session=private|backend runner crashed/.test(log.text))).toBe(false)
     expect((await readView(f.engine)).notice).not.toContain('backend runner crashed')
   }
 })
 
-test('a native streaming HTTP error logs the missing body without replaying the request', async () => {
+test('a native streaming HTTP error logs only the request ID without replaying the request', async () => {
   const f = fixture()
   const next = Object.assign(async (e: FetchInput) => {
     f.sent.push(e)
@@ -1269,18 +1274,16 @@ test('a native streaming HTTP error logs the missing body without replaying the 
     expect(await executionFetch(f.engine, f.request(model), next)).toEqual(result)
   })
   expect(f.sent).toHaveLength(1)
-  const debug = f.logs.filter(log => log.to === 'debug')
-  expect(debug).toHaveLength(1)
-  expect(JSON.parse(debug[0]!.text.replace('Ollama failure: ', ''))).toEqual({ requestId: 'ollama-request-123', responseBody: null })
+  expectFailureLog(f, 'ollama-request-123')
 })
 
-test('failed diagnostic formatting or logging cannot change the HTTP denial or trigger a fallback', async () => {
-  for (const phase of ['preparation', 'response']) for (const failure of ['format', 'log']) {
+test('unreadable headers or failed logging cannot change the HTTP denial or trigger a fallback', async () => {
+  for (const phase of ['preparation', 'response']) for (const failure of ['headers', 'log']) {
     const f = fixture()
     if (failure === 'log') f.engine.ui.log = () => { throw new Error('Debug log unavailable') }
-    const response = { ...ok.value, ok: false, status: 500, get text() {
-      if (failure === 'format') throw new Error('Body unavailable')
-      return 'runner crashed'
+    const response = { ...ok.value, ok: false, status: 500, get headers() {
+      if (failure === 'headers') throw new Error('Headers unavailable')
+      return {}
     } }
     if (phase === 'preparation') f.engine.http.fetch = async () => response
     const next = Object.assign(async (e: FetchInput) => { f.sent.push(e); return { value: response } },
@@ -1333,7 +1336,7 @@ test('completion-only errors surface for Ollama while cancellation and native tu
     if (mode === 'full' && reason === 'error') {
       expect(visible).toHaveLength(1)
       expect(visible[0]!.text).toContain('Claude Code reported an API error')
-      expect(JSON.parse(f.logs.find(log => log.to === 'debug')!.text.replace('Ollama failure: ', ''))).toEqual({ requestId: newStep ? null : 'completed-request', responseBody: null })
+      expectFailureLog(f, newStep ? null : 'completed-request')
     } else expect(visible).toHaveLength(0)
   }
 })
