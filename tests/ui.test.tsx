@@ -59,7 +59,7 @@ function setup(on: On, initialState = initial, entrypoint?: string) {
 }
 
 test('startup drops request and discovery caches without reading them or changing preferences', async ($, on) => {
-  const f = setup(on, { ...initial, preferences: { ...initial.preferences, enabled: false } })
+  const f = setup(on, { ...initial, notice: 'Ollama ergo:cloud · response · HTTP 400', preferences: { ...initial.preferences, enabled: false } })
   const before = [...f.values]
   const legacy = 'request-template-v1:["ui-test","main"]'
   f.values.set(legacy, { version: 1, system: 'private', tools: [] })
@@ -68,6 +68,7 @@ test('startup drops request and discovery caches without reading them or changin
   on('store.keys', () => ({ value: [...f.values.keys()] }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/project', surface: 'terminal', isInteractive: true })
+  expect(f.state().notice).toBe('')
   expect(f.reads).not.toContain(legacy)
   expect(f.reads.some(key => key.startsWith('model-discovery-'))).toBe(false)
   expect([...f.values]).toEqual(before)

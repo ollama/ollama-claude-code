@@ -49,7 +49,7 @@ async function refresh($: EngineInterface, reason: 'session' | 'picker' | 'endpo
     await updateView($, current => {
       const state = { ...atEndpoint(current, connection.base),
         ...(revision === preferenceRevision ? { preferences, seed } : {}),
-        ...(reason === 'session' ? { models: [], connectionIssue: undefined, modelWindow: undefined } : {}) }
+        ...(reason === 'session' ? { models: [], notice: '', connectionIssue: undefined, modelWindow: undefined } : {}) }
       if (reason === 'picker') {
         const cached = cachedModels(connection.base)
         if (cached.length) state.models = pickerRows(state, cached)

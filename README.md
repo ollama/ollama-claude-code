@@ -44,7 +44,7 @@ When you switch to a text-only model, the mod replaces earlier images and images
 
 The mod keeps system prompts, tool definitions, and conversation history in memory only. Claude Code manages its own transcripts. After a reload, the mod can rebuild a request from the current chat when Claude Code supplies the system prompt and tools. A running subagent can resume when its tool results match its own transcript and its model and Ollama address are unchanged. If context is missing, the mod stops before forwarding the request to either provider. Retry the message or rerun the affected subagent.
 
-The settings panel shows the Ollama model and its supported effort options. The mode selector stays in the Ollama bar while settings are open. Select the X to close the panel. Errors remain visible when settings are closed.
+The settings panel shows the Ollama model and its supported effort options. The mode selector stays in the Ollama bar while settings are open. Select the X to close the panel. Request errors appear in the conversation. The bar shows settings and connection issues.
 
 Open **Advanced** for context length and the Ollama address. Context length defaults to **Auto**. It follows Ollama's running allocation, the model's configured context length or the cloud model's reported limit. When Ollama hasn't reported a size, the mod leaves the host limit alone. Choose a smaller limit under **Advanced** to cap the current model at this address. Select **Auto** to clear the override.
 

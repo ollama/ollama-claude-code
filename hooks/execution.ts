@@ -26,7 +26,6 @@ type Run = {
   resolvedModel?: string
   failure?: string
   noticeRevision?: number
-  previousNotice?: string
   previousConnectionIssue?: string
   worker?: boolean
   previousWorker?: WorkerRoute
@@ -93,8 +92,7 @@ async function fail($: EngineInterface, run: Run, phase: string, reason: string,
     const responseBody = redactResponseBody(response, run.connection?.key)
     $.ui.log(`Ollama failure: ${JSON.stringify({ requestId, responseBody })}`, { to: 'debug' })
   } catch { /* Diagnostics cannot change delivery. */ }
-  // The transcript belongs to the chat that launched the run, even if the
-  // user has since changed models or a newer turn owns the status bar.
+  // Keep request errors in the originating chat, out of the settings bar.
   if (firstFailure) {
     try {
       if (run.sessionId === await $.session.id()) {
@@ -102,29 +100,6 @@ async function fail($: EngineInterface, run: Run, phase: string, reason: string,
         $.ui.log(`Ollama ${role} failed (${model}${status ? `, HTTP ${status}` : ''}). ${detail}`, { to: 'transcript' })
       }
     } catch { /* Keep the original failure when the host cannot display a notice. */ }
-  }
-  // A worker's history error belongs with that worker in the transcript.
-  if (firstFailure && run.noticeRevision !== undefined && !(run.worker && phase === 'history')) {
-    const owner = run.sessionId
-    const effort = run.worker ? 'subagentEffort' : 'fullEffort'
-    try {
-      const preferences = await getPreferences($)
-      if (owner === await $.session.id() && noticeRevisions.get(owner) === run.noticeRevision &&
-          preferences.enabled && (run.worker || preferences.mode === 'full') && preferences.model === run.model && preferences[effort] === run.effort) {
-        await updateView($, current => {
-          if (current.owner !== owner || noticeRevisions.get(owner) !== run.noticeRevision ||
-              current.notice !== run.previousNotice || !current.preferences.enabled || (!run.worker && current.preferences.mode !== 'full') ||
-              current.preferences.model !== run.model || current.preferences[effort] !== run.effort) return current
-          if (phase === 'connection') {
-            if (!run.connection) return { ...current, notice: detail }
-            if (current.endpoint && current.endpoint !== run.connection.base) return current
-            return { ...current, connectionIssue: detail, notice: '' }
-          }
-          const hint = phase === 'history' ? '' : ' Choose a model with /ollama model.'
-          return { ...current, notice: `Ollama ${model} · ${phase}${status ? ` · HTTP ${status}` : ''}: ${detail}${hint}` }
-        })
-      }
-    } catch { /* A notice must not replace or hide the original request failure. */ }
   }
   return { deny: run.failure }
 }
@@ -184,7 +159,7 @@ async function snapshot($: EngineInterface, stepModel: string, worker: boolean, 
   const run: Run = {
     sessionId, stepModel, model, effort, worker,
     previousWorker: agentId && view?.owner === sessionId ? view.workers?.find(w => w.agentId === agentId) : undefined,
-    previousNotice: view?.notice, previousConnectionIssue: view?.connectionIssue,
+    previousConnectionIssue: view?.connectionIssue,
     previousWarningTurn: view?.routingWarning?.turnId, noticeRevision: noticeRevisions.get(sessionId),
   }
   if (model) {
@@ -638,13 +613,6 @@ async function sendToOllama($: EngineInterface, run: Run, connection: Connection
       await updateView($, state => state.owner === run.sessionId && state.endpoint === base && state.connectionIssue === run.previousConnectionIssue
         ? { ...state, connectionIssue: undefined } : state).catch(() => undefined)
       run.previousConnectionIssue = undefined
-    }
-    // A success on this model retires the failure notice it found showing,
-    // which otherwise stayed until a settings change.
-    const shown = run.previousNotice
-    if (shown?.startsWith(`Ollama ${label(run.model)} · `)) {
-      run.previousNotice = ''
-      await updateView($, state => state.owner === run.sessionId && state.notice === shown ? { ...state, notice: '' } : state).catch(() => undefined)
     }
     return response
   }

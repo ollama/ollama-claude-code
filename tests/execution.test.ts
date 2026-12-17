@@ -3,6 +3,7 @@ import type { EngineInterface, Hook } from 'claude-code'
 import type { Preferences } from '../types'
 import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, forgetChat, recordResponse } from '../hooks/execution'
 import { readView, updateView } from '../hooks/runtime'
+import { OllamaConnectionError } from '../hooks/ollama'
 
 // Direct hook fixtures exercise the local routing decisions. They do not claim
 // to simulate native transport, permissions or the host's streaming reader.
@@ -135,13 +136,14 @@ test('interrupted streams preserve the original error and never replay', async (
   expect(caught).toBe(error)
   expect(JSON.parse(f.logs.find(log => log.to === 'debug')!.text.replace('Ollama failure: ', ''))).toEqual({ requestId: 'interrupted-request', responseBody: null })
   expect(f.sent).toHaveLength(1)
-  const { notice } = await readView(f.engine)
-  expect(notice).toContain('interrupted')
-  expect(notice).not.toContain(error.message)
+  const message = f.logs.find(log => log.to === 'transcript')!.text
+  expect(message).toContain('interrupted')
+  expect(message).not.toContain(error.message)
+  expect((await readView(f.engine)).notice).toBe('')
 })
 
 test('HTTP failures stop routed requests, retain Ollama selection, and never replay on Claude', async () => {
-  for (const status of [429, 503]) {
+  for (const status of [400, 429, 503]) {
     const f = fixture('full', true)
     const next = Object.assign(async (e: FetchInput) => {
       f.sent.push(e)
@@ -151,9 +153,10 @@ test('HTTP failures stop routed requests, retain Ollama selection, and never rep
       const result = await executionFetch(f.engine, f.request(model), next)
       expect(result.deny).toContain(`HTTP ${status}`)
       expect(result.deny).toContain('/ollama model')
-      const { notice } = await readView(f.engine)
-      expect(notice).toContain(`HTTP ${status}`)
-      expect(notice).not.toContain('secret response body')
+      const message = f.logs.find(log => log.to === 'transcript')!.text
+      expect(message).toContain(`HTTP ${status}`)
+      expect(message).not.toContain('secret response body')
+      expect((await readView(f.engine)).notice).toBe('')
       await updateView(f.engine, state => ({ ...state, notice: 'Retrying now' }))
       const retry = await executionFetch(f.engine, f.request('claude-original'), next)
       expect(retry).toEqual(result)
@@ -522,7 +525,8 @@ test('a missing main reply stays visible and gives recovery advice for the conve
     expect(denied.deny).not.toContain('/ollama model')
   }, undefined, 1)
   expect(f.sent).toHaveLength(1)
-  expect((await readView(f.engine)).notice).toContain('The previous assistant response is unavailable.')
+  expect(f.logs.find(log => log.to === 'transcript')!.text).toContain('The previous assistant response is unavailable.')
+  expect((await readView(f.engine)).notice).toBe('')
 })
 
 test('a main tool loop reuses only a complete matching reply on the current branch', async () => {
@@ -790,7 +794,7 @@ test('a resumed chat ignores old disk data and stops when the prompt or tools ar
     })
     await f.finish(id)
   }
-  expect((await readView(f.engine)).notice).toContain('Retry this message.')
+  expect((await readView(f.engine)).notice).toBe('')
   expect(f.sent).toHaveLength(1)
   await f.step(`${f.id}-fresh`, 'claude-native', async model => {
     expect(await f.send(model, { thread: { type: 'create' }, system: 'fresh', tools: [], messages: [{ role: 'user', content: 'new' }] })).toBe(ok)
@@ -1301,17 +1305,10 @@ test('completion-only errors surface for Ollama while cancellation and native tu
   }
 })
 
-test('a retry after Ollama restarts clears its connection warning and keeps other notices', async () => {
+test('a successful request clears an offline warning from settings and keeps other notices', async () => {
   const f = fixture('full', true)
-  await updateView(f.engine, state => ({ ...state, endpoint: 'http://127.0.0.1:11434' }))
-  const online = f.engine.http.fetch
-  f.engine.http.fetch = async () => { throw new Error('Connection refused') }
-  await f.step(f.id, 'claude-native', async model => {
-    const failure = await f.send(model)
-    expect((await readView(f.engine)).connectionIssue).toBe(failure.deny)
-  })
-  f.engine.http.fetch = online
-  await updateView(f.engine, state => ({ ...state, notice: 'Another notice' }))
+  const endpoint = 'http://127.0.0.1:11434'
+  await updateView(f.engine, state => ({ ...state, endpoint, connectionIssue: new OllamaConnectionError(endpoint).message, notice: 'Another notice' }))
   await f.step(`${f.id}-retry`, 'claude-native', async model => {
     expect(await f.send(model)).toBe(ok)
   })
@@ -1376,14 +1373,8 @@ test('a failed capability lookup stops the turn without a second lookup or an in
   expect(f.sent).toHaveLength(0)
 })
 
-test('a later success clears its own error or routing warning and leaves other notices', async () => {
+test('a later success clears the routing warning and leaves settings notices alone', async () => {
   const f = fixture('full', true)
-  const unavailable = Object.assign(async () => ({ value: { ...ok.value, status: 503, ok: false } }),
-    { signal: f.controller.signal, origin: { plugin: 'engine', tier: 'core' } }) as unknown as FetchNext
-  await f.step(f.id, 'claude-native', async model => { await executionFetch(f.engine, f.request(model), unavailable) })
-  expect((await readView(f.engine)).notice).toContain('Ollama ollama-model · response · HTTP 503')
-  await f.run(`${f.id}-recovered`)
-  expect((await readView(f.engine)).notice).toBe('')
   await updateView(f.engine, state => ({ ...state, notice: 'Could not save this change. Try again.' }))
   // A parallel worker's request neither counts for a missed turn nor clears its warning.
   const worker = `${f.id}-worker`
