@@ -11,27 +11,21 @@ permissions:
 jobs:
   review:
     runs-on: ubuntu-latest
-    outputs:
-      status: ${{ steps.review.outputs.status }}
     steps:
-      - id: review
-        uses: ollama/ollama-action@6b81f22d17f1c97ea774f0e5936443237da04510
+      - uses: ollama/ollama-action@803f4b5c3a35994de0e83f03807372886cecff3e
         with:
           ollama_api_key: ${{ secrets.OLLAMA_API_KEY }}
-          comment_on_clean: false
           prompt: |
             Look for bugs and regressions. Check that chats and subagents use
             the intended model after switching modes or resuming a session.
 
   security:
-    needs: review
     runs-on: ubuntu-latest
     steps:
-      - uses: ollama/ollama-action@6b81f22d17f1c97ea774f0e5936443237da04510
+      - uses: ollama/ollama-action@803f4b5c3a35994de0e83f03807372886cecff3e
         with:
           ollama_api_key: ${{ secrets.OLLAMA_API_KEY }}
           model: glm-5.4
-          comment_on_clean: ${{ needs.review.outputs.status == 'clean' }}
           prompt: |
             Report only security and privacy issues. Check whether API keys or
             private prompts can leak into logs or reach an unintended host.
