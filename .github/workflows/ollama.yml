@@ -11,7 +11,7 @@ jobs:
   review:
     runs-on: ubuntu-latest
     steps:
-      - uses: ollama/ollama-action@7e0dceb36a018e3e58128b8e5a2d35463b2be14d # v0.1.0
+      - uses: ollama/ollama-action@80995d2078ac820b9ca97ca255228c4a50029e56
         with:
           ollama_api_key: ${{ secrets.OLLAMA_API_KEY }}
           prompt: |
@@ -21,7 +21,7 @@ jobs:
   security:
     runs-on: ubuntu-latest
     steps:
-      - uses: ollama/ollama-action@7e0dceb36a018e3e58128b8e5a2d35463b2be14d # v0.1.0
+      - uses: ollama/ollama-action@80995d2078ac820b9ca97ca255228c4a50029e56
         with:
           ollama_api_key: ${{ secrets.OLLAMA_API_KEY }}
           model: glm-5.4
