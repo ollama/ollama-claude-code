@@ -12,7 +12,7 @@ type Fetch = Parameters<Hook<'http.fetch'>>
 type Body = Parameters<typeof toOllamaBody>[0]
 type HistoryEntry = {
   request: Body
-  native?: boolean
+  ollama: boolean
   turnId?: string
   rows?: Parameters<typeof matchingReply>[0]
   replyUuid?: string
@@ -29,6 +29,7 @@ type Run = {
   previousConnectionIssue?: string
   worker?: boolean
   previousWorker?: WorkerRoute
+  ollamaThread?: boolean
   request?: 'pending' | 'accepted'
   requestId?: string
   routing?: 'confirmed' | 'missed'
@@ -122,14 +123,20 @@ export function forgetChat(sessionId: string): void {
   }
 }
 
-function templateOnly({ system, tools }: Body): HistoryEntry {
-  return { request: { system, tools } }
+function templateOnly({ system, tools }: Body, ollama = false): HistoryEntry {
+  return { request: { system, tools }, ollama }
 }
 
-function remember(run: Run, loop: string, body: Body): void {
+async function remember($: EngineInterface, run: Run, loop: string, body: Body): Promise<void> {
   if (run.retired) return
   const key = historyKey(run.sessionId, loop)
-  history.set(key, run.model ? { request: body, turnId: run.turnId, rows: [] } : { ...templateOnly(body), native: true })
+  const ollama = Boolean(run.model)
+  history.set(key, ollama ? { request: body, ollama, turnId: run.turnId, rows: [] } : templateOnly(body))
+  // Only the provider of the last main reply needs to survive a hot reload.
+  if (loop !== MAIN || ollama === Boolean(run.ollamaThread)) return
+  run.ollamaThread = ollama
+  await updateView($, state => state.owner === run.sessionId && !run.retired
+    ? { ...state, ollamaThread: ollama } : state).catch(() => undefined)
 }
 
 async function continuesRememberedReply($: EngineInterface, entry: HistoryEntry): Promise<boolean> {
@@ -158,6 +165,7 @@ async function snapshot($: EngineInterface, stepModel: string, worker: boolean, 
   if (!noticeRevisions.has(sessionId)) noticeRevisions.set(sessionId, ++noticeSequence)
   const run: Run = {
     sessionId, stepModel, model, effort, worker,
+    ollamaThread: view?.ollamaThread,
     previousWorker: agentId && view?.owner === sessionId ? view.workers?.find(w => w.agentId === agentId) : undefined,
     previousConnectionIssue: view?.connectionIssue,
     previousWarningTurn: view?.routingWarning?.turnId, noticeRevision: noticeRevisions.get(sessionId),
@@ -287,7 +295,7 @@ export async function executionCompact($: Parameters<Hook<'session.compact'>>[0]
     const result = await next(e)
     // Compaction can keep the last reply's UUID while replacing its entire prefix.
     if (e.trigger !== 'precompute' && result.messages && previous && history.get(key) === previous) {
-      history.set(key, templateOnly(previous.request))
+      history.set(key, templateOnly(previous.request, previous.ollama))
     }
     return result
   } finally {
@@ -351,7 +359,7 @@ export async function executionComplete($: Parameters<Hook<'turn.complete'>>[0],
         entry.rows = undefined
         entry.turnId = undefined
         if (!completed || e.reason !== 'answer' || e.isAborted || run.request !== 'accepted' || run.failure) {
-          history.set(historyKey(run.sessionId, MAIN), templateOnly(entry.request))
+          history.set(historyKey(run.sessionId, MAIN), templateOnly(entry.request, entry.ollama))
         } else if (!entry.replyUuid) {
           const rows = await $.session.messages({ last: 1 }).catch(() => undefined)
           const reply = Array.isArray(rows) ? rows.at(-1) : undefined
@@ -481,23 +489,23 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
     return { deny: compacting ? 'Ollama routing is off. ' + CHOOSE_NATIVE : CHOOSE_NATIVE }
   }
   if (run.model && !compacting) run.request = 'pending'
-  // After an Ollama reply or a reload, Claude may not know the previous ID.
-  // Rebuild once and let Claude own the new thread from then on.
+  // Claude can continue its own thread with just a message delta. Only an
+  // Ollama reply leaves it with a previous_message_id it cannot resolve.
   const restart = !run.model && !run.worker && !compacting && body.thread?.type === 'continue' &&
-    !history.get(historyKey(run.sessionId, loop))?.native
+    (history.get(historyKey(run.sessionId, loop))?.ollama ?? run.ollamaThread)
   let whole = body
   if (body.thread && body.thread.type !== 'create' && (run.model || restart)) {
     if (compacting || body.thread.type !== 'continue') return fail($, run, 'history', 'This conversation continuation is not supported.')
     const restored = await continuation($, run, loop, body, next.signal).catch(() => 'The conversation history could not be read.')
     if (next.signal.aborted || run.retired) return { deny: 'Request cancelled.' }
-    if (typeof restored === 'string') return restart ? { deny: restored + ' Start a new conversation.' } : fail($, run, 'history', restored)
+    if (typeof restored === 'string') return restart ? { deny: restored + ' Retry this message.' } : fail($, run, 'history', restored)
     whole = restored
     if (restart) whole.thread = { type: 'create' }
   }
 
   if (!run.model) {
     const response = await nativeRequest(e, next, whole, changed || whole !== body)
-    if (!compacting && response.value?.ok && whole.thread?.type !== 'continue') remember(run, loop, whole)
+    if (!compacting && response.value?.ok && whole.thread?.type !== 'continue') await remember($, run, loop, whole)
     return response
   }
   if (!run.connection) return fail($, run, 'connection', INVALID_CONNECTION)
@@ -604,7 +612,7 @@ async function sendToOllama($: EngineInterface, run: Run, connection: Connection
     run.requestId = header(response.value.headers, 'x-request-id') || undefined
     if (loop && !run.retired && !run.failure && !next.signal.aborted) {
       run.request = 'accepted'
-      remember(run, loop, whole)
+      await remember($, run, loop, whole)
       if (run.worker && run.turnId && run.routing !== 'confirmed') await updateWorker($, loop, run.turnId, run)
       run.routing = 'confirmed'
     }

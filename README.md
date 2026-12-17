@@ -42,7 +42,9 @@ Choosing a model in the picker or with `/ollama model MODEL` checks it with Olla
 
 When you switch to a text-only model, the mod replaces earlier images and images from tools with text markers in the outgoing request. The originals stay in the chat. To send a new image, choose a model with vision support.
 
-The mod keeps system prompts, tool definitions, and conversation history in memory only. Claude Code manages its own transcripts. After a reload, the mod can rebuild a request from the current chat when Claude Code supplies the system prompt and tools. A running subagent can resume when its tool results match its own transcript and its model and Ollama address are unchanged. If context is missing, the mod stops before forwarding the request to either provider. Retry the message or rerun the affected subagent.
+The mod keeps system prompts, tool definitions, and conversation history in memory only. Claude Code manages its own transcripts. In **Off** and **Subagents**, Claude continues its own conversations across plugin reloads. When switching back from Ollama, the mod uses the current chat to start a new Claude thread. If Claude Code omits the system prompt or tools after a reload, retry the message in the same chat.
+
+A running subagent can resume when its tool results match its own transcript and its model and Ollama address are unchanged. If the mod cannot reconstruct the request, it stops before forwarding it to either provider. Rerun the affected subagent.
 
 The settings panel shows the Ollama model and its supported effort options. The mode selector stays in the Ollama bar while settings are open. Select the X to close the panel. Request errors appear in the conversation. The bar shows settings and connection issues.
 

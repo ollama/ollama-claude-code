@@ -37,6 +37,7 @@ export type ViewState = {
   models: OllamaModel[]
   connectionIssue?: string
   routingWarning?: { turnId: string; model: string; worker: boolean }
+  ollamaThread?: boolean
   workers?: WorkerRoute[]
   endpoint: string
   settingsOpen: boolean

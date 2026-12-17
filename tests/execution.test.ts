@@ -355,7 +355,7 @@ test('a late completion from a different main turn cannot unroute an active step
   expect(f.sent[0]?.url).toBe('http://127.0.0.1:11434/v1/messages')
 })
 
-test('Off and Subagents preserve native model changes within the main turn', async () => {
+test('Off and Subagents preserve native model changes and let Claude continue after a reload', async () => {
   for (const enabled of [false, true]) {
     const f = fixture('subagent')
     f.preferences.enabled = enabled
@@ -367,6 +367,13 @@ test('Off and Subagents preserve native model changes within the main turn', asy
       expect(f.sent[index]?.url).toBe('https://api.anthropic.com/v1/messages')
       expect(bodyOf(f.sent[index]).model).toBe(nativeModel)
     }
+    await f.finish(f.id)
+    forgetChat(f.id)
+    const delta = { thread: { type: 'continue', previous_message_id: 'msg_claude' }, messages: [{ role: 'user', content: 'next' }] }
+    await f.step(`${f.id}-reload`, 'claude-native-fallback', async model => {
+      expect(await f.send(model, delta)).toBe(ok)
+      expect(bodyOf(f.sent.at(-1))).toEqual({ model, ...delta })
+    })
   }
 })
 
@@ -1071,23 +1078,36 @@ test('a native conversation request that still names the default alias is refuse
   expect(f.sent).toEqual([])
 })
 
-test('returning from Full to a native model keeps prior Ollama history safe for Claude', async () => {
-  const f = fixture()
+test('returning from Full rebuilds only the first Claude request, even across reloads', async () => {
+  const f = fixture('full', true)
   await f.step(f.id, 'claude-old', async model => { await f.send(model) })
+  await f.finish(f.id)
+  forgetChat(f.id)
   f.stored.set(`preferences:${f.id}`, { version: 1, value: { ...f.preferences, enabled: false } })
+  const delta = { thread: { type: 'continue', previous_message_id: 'msg_ollama' }, messages: [{ role: 'user', content: 'next' }] }
+  await f.step(`${f.id}-partial`, 'claude-selected', async model => {
+    expect((await f.send(model, delta)).deny).toContain('Retry this message.')
+    expect(f.sent).toHaveLength(1)
+  })
   await f.step(`${f.id}-native`, 'claude-selected', async model => {
     expect(model).toBe('claude-selected')
     Object.assign(f.engine.session, { messages: async () => [
       { role: 'user', content: 'hello' },
       { role: 'assistant', content: [{ type: 'thinking', thinking: 'unsigned' }, { type: 'text', text: 'prior answer' }] },
     ] })
-    await f.continueWith(model)
+    expect(await f.send(model, { ...delta, system: 'prompt', tools: [] })).toBe(ok)
   })
   expect(f.sent[1]?.url).toBe('https://api.anthropic.com/v1/messages')
   const body = bodyOf(f.sent[1])
   expect(body.model).toBe('claude-selected')
   expect(body.thread).toEqual({ type: 'create' })
   expect(body.messages.map((m: { content: unknown }) => m.content)).toEqual(['hello', [{ type: 'text', text: 'prior answer' }], 'next'])
+  await f.finish(`${f.id}-native`)
+  forgetChat(f.id)
+  await f.step(`${f.id}-later`, 'claude-selected', async model => {
+    expect(await f.continueWith(model)).toBe(ok)
+    expect(bodyOf(f.sent.at(-1)).thread.type).toBe('continue')
+  })
 })
 
 test('Full sends the main request and parallel native Haiku agents to the selected Ollama model', async () => {
