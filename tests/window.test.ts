@@ -37,14 +37,16 @@ function fixture(initial?: string) {
     } }
 }
 
-test('local training maximum stays unknown until an allocation is reported; cloud uses its maximum', async () => {
+test('local and cloud models use their reported context limits', async () => {
   const f = fixture()
   const { window } = await lookupWindow(f.engine, local, 'large')
   expect(window.maximum).toBe(1048576)
   expect(window.effective).toBeUndefined()
   f.running(32768)
   expect((await lookupWindow(f.engine, local, 'large')).window).toMatchObject({ maximum: 1048576, effective: 32768 })
-  expect((await lookupWindow(f.engine, cloud, 'large')).window).toMatchObject({ maximum: 1048576, effective: 1048576 })
+  await expect(saveModelWindow(f.engine, local, 'large', '65536')).rejects.toThrow('reported capacity')
+  expect((await lookupWindow(f.engine, cloud, 'large')).window.effective).toBe(1048576)
+  expect((await lookupWindow(f.engine, local, 'model:cloud')).window.effective).toBe(1048576)
 })
 
 test('offline startup never applies a context limit from a saved discovery list', async () => {
@@ -55,19 +57,17 @@ test('offline startup never applies a context limit from a saved discovery list'
     { name: 'local-model', isCloud: false, contextLength: 0, maximumContext: 1048576, efforts: [] },
   ])
   expect((await lookupWindow(f.engine, local, 'kimi:cloud')).window.effective).toBeUndefined()
-  expect((await lookupWindow(f.engine, cloud, 'kimi:cloud')).window.effective).toBe(undefined)
-  expect((await lookupWindow(f.engine, local, 'local-model')).window.effective).toBe(undefined)
+  expect((await lookupWindow(f.engine, cloud, 'kimi:cloud')).window.effective).toBeUndefined()
+  expect((await lookupWindow(f.engine, local, 'local-model')).window.effective).toBeUndefined()
 })
 
 test('manual windows are endpoint/model scoped, bounded by known maximum, and reset without metadata', async () => {
   const f = fixture()
   expect((await saveModelWindow(f.engine, local, 'large', '65536')).effective).toBe(65536)
-  expect((await lookupWindow(f.engine, cloud, 'large')).window.override).toBe(undefined)
-  expect((await lookupWindow(f.engine, local, 'different')).window.override).toBe(undefined)
+  expect((await lookupWindow(f.engine, cloud, 'large')).window.override).toBeUndefined()
+  expect((await lookupWindow(f.engine, local, 'different')).window.override).toBeUndefined()
   for (const value of ['0', '1.5', '9007199254740992', '1048577']) {
-    let failed = false
-    try { await saveModelWindow(f.engine, local, 'large', value) } catch { failed = true }
-    expect(failed).toBe(true)
+    await expect(saveModelWindow(f.engine, local, 'large', value)).rejects.toThrow(/Context/)
   }
   f.offline()
   expect((await lookupWindow(f.engine, local, 'large')).window.effective).toBe(65536)
@@ -145,7 +145,7 @@ test('release restores an unset environment and preserves another writer taking 
   await captureWindow(f.engine, run, cloud, 'large')
   expect(f.value()).toBe('1048576')
   await releaseWindow(f.engine, run)
-  expect(f.value()).toBe(undefined)
+  expect(f.value()).toBeUndefined()
   const later = {}
   await captureWindow(f.engine, later, cloud, 'large')
   f.external('16384')
@@ -153,7 +153,6 @@ test('release restores an unset environment and preserves another writer taking 
   expect(f.value()).toBe('16384')
   await resetWindows(f.engine)
 })
-
 
 test('disabled native compaction leaves the user runtime cap untouched', async () => {
   const f = fixture('262144')
@@ -166,18 +165,6 @@ test('disabled native compaction leaves the user runtime cap untouched', async (
   await resetWindows(f.engine)
 })
 
-
-test('a local cloud proxy reports its real maximum and a local override cannot enlarge the allocation', async () => {
-  const f = fixture()
-  expect((await lookupWindow(f.engine, local, 'model:cloud')).window.effective).toBe(1048576)
-  f.running(32768)
-  let failed = false
-  try { await saveModelWindow(f.engine, local, 'large', '65536') } catch { failed = true }
-  expect(failed).toBe(true)
-  expect((await lookupWindow(f.engine, local, 'large')).window.effective).toBe(32768)
-})
-
-
 test('metadata arriving after a run ends cannot reapply its window; concurrent overrides keep save order', async () => {
   const f = fixture()
   await resetWindows(f.engine)
@@ -188,7 +175,7 @@ test('metadata arriving after a run ends cannot reapply its window; concurrent o
   await releaseWindow(f.engine, run)
   held.release()
   await capture
-  expect(f.value()).toBe(undefined)
+  expect(f.value()).toBeUndefined()
 
   const saving = f.pause()
   const first = saveModelWindow(f.engine, local, 'large', '32768')
@@ -204,13 +191,12 @@ test('reload recovers only an environment value the prior activation still owns'
   const f = fixture('32768')
   f.owner(undefined, '32768')
   await resetWindows(f.engine, true)
-  expect(f.value()).toBe(undefined)
+  expect(f.value()).toBeUndefined()
   f.external('65536')
   f.owner('131072', '32768')
   await resetWindows(f.engine, true)
   expect(f.value()).toBe('65536')
 })
-
 
 test('model context metadata follows the declared architecture rather than vision metadata', () => {
   const model_info = { 'general.architecture': 'text', 'vision.context_length': 512, 'text.context_length': 65536 }

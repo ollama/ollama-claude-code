@@ -44,10 +44,7 @@ test('request preparation builds fresh headers and never copies native credentia
 test('non-tool and decision models are rejected before an inference request is prepared', async () => {
   for (const capabilities of [['completion'], ['tools', 'decision']]) {
     const f = fixture({ capabilities })
-    let rejected = false
-    try { await prepareRequest(f.engine, body, 'unsupported-model', undefined, local) }
-    catch { rejected = true }
-    expect(rejected).toBe(true)
+    await expect(prepareRequest(f.engine, body, 'unsupported-model', undefined, local)).rejects.toThrow()
     expect(f.requests.length).toBe(1)
     expect(f.requests[0]?.url).toBe('http://localhost:11434/api/show')
   }
