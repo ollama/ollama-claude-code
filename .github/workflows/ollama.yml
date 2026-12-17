@@ -1,0 +1,30 @@
+name: Ollama
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review, synchronize]
+
+permissions:
+  pull-requests: write
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ollama/ollama-action@7e0dceb36a018e3e58128b8e5a2d35463b2be14d # v0.1.0
+        with:
+          ollama_api_key: ${{ secrets.OLLAMA_API_KEY }}
+          prompt: |
+            Look for bugs and regressions. Check that chats and subagents use
+            the intended model after switching modes or resuming a session.
+
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ollama/ollama-action@7e0dceb36a018e3e58128b8e5a2d35463b2be14d # v0.1.0
+        with:
+          ollama_api_key: ${{ secrets.OLLAMA_API_KEY }}
+          model: glm-5.4
+          prompt: |
+            Report only security and privacy issues. Check whether API keys or
+            private prompts can leak into logs or reach an unintended host.
