@@ -4,15 +4,19 @@ on:
   pull_request:
     types: [opened, reopened, ready_for_review, synchronize]
 
-# The action reads diffs through the pull requests API and skips forks, bots, and drafts.
+# The action reads the diff through the pull requests API without checking out code.
 permissions:
   pull-requests: write
 
 jobs:
   review:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.type == 'User' &&
+      !github.event.pull_request.draft
     runs-on: ubuntu-latest
     steps:
-      - uses: ollama/ollama-action@v0.1.1
+      - uses: ollama/ollama-action@14f7a440595c16b93944656fb848c3ab850d3f3b # v0.1.1
         with:
           ollama_api_key: ${{ secrets.OLLAMA_API_KEY }}
           prompt: |
@@ -20,9 +24,13 @@ jobs:
             the intended model after switching modes or resuming a session.
 
   security:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.type == 'User' &&
+      !github.event.pull_request.draft
     runs-on: ubuntu-latest
     steps:
-      - uses: ollama/ollama-action@v0.1.1
+      - uses: ollama/ollama-action@14f7a440595c16b93944656fb848c3ab850d3f3b # v0.1.1
         with:
           ollama_api_key: ${{ secrets.OLLAMA_API_KEY }}
           model: glm-5.4
