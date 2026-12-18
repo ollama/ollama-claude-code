@@ -3,10 +3,14 @@ import { canonicalModel } from './catalog'
 import { cachedModels } from './discovery'
 import { getChat } from './runtime'
 
+export function isClaudeModel(model?: string): boolean {
+  return !!model && /^claude-[\w.-]+(?:\[1m\])?$/i.test(model)
+}
+
 // A missing catalog entry cannot prove that a model belongs to Claude.
 // Only an explicitly configured gateway can use other model names.
 export async function allowNativeModel($: EngineInterface, url: string, model: string): Promise<boolean> {
-  if (/^claude-[\w.-]+(?:\[1m\])?$/i.test(model)) return true
+  if (isClaudeModel(model)) return true
   const base = await $.env.get('ANTHROPIC_BASE_URL')
   if (!base) return false
   const target = new URL(url)

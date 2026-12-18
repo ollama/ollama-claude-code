@@ -870,13 +870,13 @@ test('concurrent and same-step retries cannot replay a stream or consume the nex
   expect(f.sent[3]?.url).toBe(ollama)
 })
 
-test('Off passes Claude requests and retries through untouched, including native tools and side requests', async () => {
+test('Off passes ordinary Claude requests and custom provider requests through untouched on retry', async () => {
   const f = fixture('full', true)
   f.preferences.enabled = false
   for (const [model, provider] of [['claude-original', undefined], ['custom-provider', 'https://provider.example']] as const) {
     f.engine.env.get = async key => key === 'ANTHROPIC_BASE_URL' ? provider : undefined
-    const body = { model, messages: [{ role: 'assistant', content: [{ type: 'thinking' }] }],
-      tools: [{ type: 'web_search_20250305', allowed_domains: [] }] }
+    const body = provider ? { messages: [{ role: 'assistant', content: [{ type: 'thinking' }] }],
+      tools: [{ type: 'web_search_20250305', allowed_domains: [] }] } : undefined
     const input = { ...f.request(model, undefined, body), url: provider ? provider + '/v1/messages' : native }
     const send = async () => {
       expect(await f.fetch(input)).toBe(ok)
@@ -887,6 +887,23 @@ test('Off passes Claude requests and retries through untouched, including native
     await send()
   }
   expect(f.writes).toEqual([])
+})
+
+test('Off cleans up unsigned thinking and empty search filters only on the outgoing Claude request', async () => {
+  const f = fixture()
+  f.preferences.enabled = false
+  const signed = { type: 'thinking', thinking: 'signed', signature: 'signature' }
+  const tool = { type: 'web_search_20250305', blocked_domains: ['example.com'] }
+  const body = {
+    messages: [{ role: 'assistant', content: [{ type: 'thinking', thinking: 'old' }, signed] }],
+    tools: [{ ...tool, allowed_domains: [] }],
+  }
+  await f.step(f.id, 'claude-native', async model => {
+    const input = f.request(model, undefined, body)
+    expect(await f.fetch(input)).toBe(ok)
+    expect(bodyOf(input)).toEqual({ model, ...body })
+    expect(bodyOf(f.sent[0])).toEqual({ model, messages: [{ role: 'assistant', content: [signed] }], tools: [tool] })
+  })
 })
 
 test('stale Ollama selections and unresolved aliases cannot reach Claude', async () => {

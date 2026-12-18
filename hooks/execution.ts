@@ -6,7 +6,7 @@ import { getConnection, prepareRequest, OllamaConnectionError, OllamaRequestErro
 import type { Connection } from './ollama'
 import { matchingReply, toOllamaBody, toolResultsMatch, withoutUnsignedThinking } from './route'
 import { captureWindow, releaseWindow } from './window'
-import { allowNativeModel } from './models'
+import { allowNativeModel, isClaudeModel } from './models'
 import { redactResponseBody } from './diagnostics'
 
 type Fetch = Parameters<Hook<'http.fetch'>>
@@ -382,13 +382,14 @@ function workerRouteChanged(run: Run): boolean {
 
 // A thrown hook can let the host continue with the original request.
 // Check the fields used to classify requests before touching either route.
-function messageBody(raw: string, modelOnly = false): Body | undefined {
+function messageBody(raw: string, passthrough = false): Body | undefined {
   let body: Body
   try { body = JSON.parse(raw) } catch { return }
   if (!body || typeof body !== 'object' || Array.isArray(body)) return
   const { model, thread, tools, system, messages } = body
   if (model !== undefined && typeof model !== 'string') return
-  if (modelOnly) return { model }
+  // Custom providers own their message formats. Only check their model in Off.
+  if (passthrough && !isClaudeModel(model)) return { model }
   if (thread !== undefined && (!thread || typeof thread !== 'object' || Array.isArray(thread))) return
   if (messages !== undefined && (!Array.isArray(messages) || messages.some(row => !row ||
     (typeof row.content !== 'string' && (!Array.isArray(row.content) || row.content.some(block => !block)))))) return
@@ -431,11 +432,9 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
     if (!await allowNativeModel($, e.url, model).catch(() => false)) {
       return { deny: !run ? OUTSIDE_STEP : compacting ? 'Ollama routing is off. ' + CHOOSE_NATIVE : CHOOSE_NATIVE }
     }
-    if (passthrough) return next(e)
     const cleaned = withoutUnsignedThinking(request)
     return next(cleaned || rewrite ? { ...e, init: { ...e.init, body: cleaned ?? JSON.stringify(request) } } : e)
   }
-  if (passthrough) return nativeRequest(body)
 
   // WebSearch includes empty lists that the native API rejects.
   const tools = body.tools ?? []
@@ -449,6 +448,8 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
       }
     }
   }
+  if (passthrough) return nativeRequest(body, changed)
+
   const beta = headers['anthropic-beta'] ?? ''
   const kind = headers['x-claude-1p-request-class']
   const side = beta.includes('auto-mode-classifier') || beta.includes('claude-code-side-query') ||

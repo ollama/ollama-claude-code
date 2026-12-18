@@ -136,18 +136,19 @@ export function toOllamaBody(body: Body, model: string, thinking?: Thinking): st
 // Claude rejects unsigned thinking and empty assistant turns in the history.
 // Return undefined when the original request can pass through unchanged.
 export function withoutUnsignedThinking(body: Body): string | undefined {
-  let isChanged = false
-  const messages = body.messages?.flatMap(message => {
+  const unsigned = (block: Block) => block.type === 'thinking' && !block.signature
+  if (!body.messages?.some(message => message.role === 'assistant' &&
+    Array.isArray(message.content) && message.content.some(unsigned))) return
+  const messages = body.messages.flatMap(message => {
     if (message.role !== 'assistant' || typeof message.content === 'string') {
       return [message]
     }
-    const content = message.content.filter(block => !(block.type === 'thinking' && !block.signature))
+    const content = message.content.filter(block => !unsigned(block))
     if (content.length === message.content.length) return [message]
-    isChanged = true
     return content.length ? [{ ...message, content }] : []
   })
 
-  return isChanged ? JSON.stringify({ ...body, messages }) : undefined
+  return JSON.stringify({ ...body, messages })
 }
 
 export function shortName(model: string): string {
