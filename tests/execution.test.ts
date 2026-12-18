@@ -942,8 +942,11 @@ test('unreadable chat settings stop inference and compaction without guessing th
 test('Full compacts a chat on a Claude model with Ollama while Subagents keeps it native', async () => {
   for (const mode of ['full', 'subagent'] as const) {
     const f = fixture(mode)
+    await compact(f, { trigger: 'manual' })
+    // Some providers omit the compaction header, leaving only the lifecycle hook.
     await compact(f, { trigger: 'manual' }, () => f.send('claude-native'))
-    expect(bodyOf(f.sent[0]).model).toBe(mode === 'full' ? 'ollama-model' : 'claude-native')
+    const expected = mode === 'full' ? 'ollama-model' : 'claude-native'
+    expect(f.sent.map(request => bodyOf(request).model)).toEqual([expected, expected])
   }
 })
 

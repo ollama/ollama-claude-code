@@ -332,9 +332,9 @@ test('Desktop /ollama model shows the native select alongside effort and Advance
   await ui.unmount()
 })
 
-test('the picker stays searchable while new models load and typing does not fetch again', async ($, on) => {
+test('after resume the terminal picker loads on open and stays searchable during refresh', async ($, on) => {
   const endpoint = 'http://picker-reopen:11434'
-  const f = setup(on, { ...initial, endpoint, models: [], settingsOpen: true })
+  const f = setup(on, { ...initial, endpoint, models: [], preferences: { ...initial.preferences, enabled: false } })
   let release!: () => void
   const waiting = new Promise<void>(resolve => { release = resolve })
   let loads = 0
@@ -344,9 +344,12 @@ test('the picker stays searchable while new models load and typing does not fetc
       if (++loads === 2) await waiting
       models.push({ name: loads === 1 ? 'model-old' : 'model-new' })
     }
-    return reply({ models })
+    return reply({ models, capabilities: ['tools'] })
   })
+  await $.classic.SessionStart({ source: 'resume', session_id: 'ui-test' })
+  await command($, '')
   const ui = await mount($, 'terminal')
+  expect(f.requests).toEqual([])
   await ui.press({ key: 'model' })
   await f.clock.settle()
   expect(await ui.find({ key: 'model-option-model-old' })).toBeDefined()
@@ -359,8 +362,9 @@ test('the picker stays searchable while new models load and typing does not fetc
   expect(loads).toBe(2)
   expect(f.state().openMenu?.query).toBe('model')
   expect(await ui.find({ key: 'model-option-model-old' })).toBeUndefined()
-  expect(await ui.find({ key: 'model-option-model-new' })).toBeDefined()
   expect(f.writes).toEqual([])
+  await ui.press({ key: 'model-option-model-new' })
+  expect(f.state().preferences).toMatchObject({ model: 'model-new', enabled: false })
   await ui.unmount()
 })
 
@@ -515,16 +519,17 @@ test('saving an address replaces the old catalog and checks the selected model a
 test('Desktop forks inherit the parent, ordinary resumes use defaults and unlinked side chats stay Off', async ($, on) => {
   const f = setup(on, initial, 'claude-desktop')
   const parent = '11111111-1111-4111-8111-111111111111'
-  f.values.set(`preferences:${parent}`, { version: 2, value: initial.preferences })
-  f.values.set('preference-defaults-v1', { version: 2, value: { ...initial.preferences, mode: 'subagent' } })
+  f.values.set(`preferences:${parent}`, { version: 2, value: { ...initial.preferences, model: 'parent' } })
+  f.values.set('preference-defaults-v1', { version: 2, value: { ...initial.preferences, mode: 'subagent', model: 'second' } })
   on('prompt.submit', (_, e) => ({ text: e.text }))
-  for (const [id, mode] of Object.entries({ fork: 'full', resume: 'subagent', 'side-chat': 'never' })) {
+  for (const [id, mode, model] of [['fork', 'full', 'parent'], ['resume', 'subagent', 'second'], ['side-chat', 'never', null]] as const) {
     f.env.CLAUDE_CODE_LAUNCHED_BY_SESSION_IDS = id === 'fork' ? parent : undefined
     f.env.CLAUDE_CODE_SIDE_CHAT = id === 'side-chat' ? '1' : undefined
     f.session(id)
     await $.classic.SessionStart({ source: 'resume', session_id: id })
     const ui = await mount($)
     expect((await ui.find({ key: 'compact-mode' }))?.props.value).toBe(mode)
+    expect(f.state().preferences.model).toBe(model)
     await ui.unmount()
     expect((await $.prompt.submit(prompt)).text).toBe('hello')
   }

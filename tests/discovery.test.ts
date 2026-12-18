@@ -7,12 +7,13 @@ function fixture(name: string) {
   const base = `http://${name}:11434`
   const requests: string[] = []
   const storage: string[] = []
+  const recordAccess = async (key: string) => { storage.push(key) }
   let local = ['old-local']
   let cloud = ['old-remote']
   let offline = false
   let cloudOffline = false
   const engine = {
-    store: { get: async (key: string) => storage.push(key), set: async (key: string) => storage.push(key) },
+    store: { get: recordAccess, set: recordAccess },
     http: { fetch: async (url: string) => {
       requests.push(url)
       if (offline || cloudOffline && url === CLOUD_CATALOG) throw new Error('offline')
