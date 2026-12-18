@@ -552,9 +552,9 @@ test('a main tool loop reuses only a complete matching reply on the current bran
     await f.run()
     await appendReply(f, 'thinking', [thinking])
     await appendReply(f, 'tool', [branch === 'wrong call' ? { ...call, id: 'other' } : call])
-    if (branch === 'compacted') await compact(f, { trigger: 'auto' }, async () => ok)
+    if (branch === 'compacted') await compact(f, { trigger: 'auto' })
     await f.run({ index: 1, body: continuation([result, update]) })
-    const sent = bodyOf(f.sent[1])
+    const sent = bodyOf(f.sent.at(-1))
     if (branch === 'live') {
       expect(reads).toEqual([{ after: 'tool' }])
       expect(sent.messages).toEqual([original, { role: 'assistant', content: [thinking, call] }, result, update])

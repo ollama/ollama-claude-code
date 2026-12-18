@@ -332,7 +332,7 @@ test('Desktop /ollama model shows the native select alongside effort and Advance
   await ui.unmount()
 })
 
-test('after resume the terminal picker loads on open and stays searchable during refresh', async ($, on) => {
+test('after resume the terminal loads models from both /ollama and the settings button', async ($, on) => {
   const endpoint = 'http://picker-reopen:11434'
   const f = setup(on, { ...initial, endpoint, models: [], preferences: { ...initial.preferences, enabled: false } })
   let release!: () => void
@@ -353,7 +353,9 @@ test('after resume the terminal picker loads on open and stays searchable during
   await ui.press({ key: 'model' })
   await f.clock.settle()
   expect(await ui.find({ key: 'model-option-model-old' })).toBeDefined()
-  await ui.press({ key: 'model' })
+  await ui.press({ key: 'settings' })
+  await ui.press({ key: 'settings' })
+  expect(loads).toBe(1)
   await ui.press({ key: 'model' })
   await ui.input({ key: 'model-search', kind: 'change', text: 'model' })
   expect(await ui.find({ key: 'model-option-model-old' })).toBeDefined()
@@ -516,15 +518,20 @@ test('saving an address replaces the old catalog and checks the selected model a
   await ui.unmount()
 })
 
-test('Desktop forks inherit the parent, ordinary resumes use defaults and unlinked side chats stay Off', async ($, on) => {
+test('Desktop forks and linked side chats inherit the parent, unlinked side chats stay Off', async ($, on) => {
   const f = setup(on, initial, 'claude-desktop')
   const parent = '11111111-1111-4111-8111-111111111111'
   f.values.set(`preferences:${parent}`, { version: 2, value: { ...initial.preferences, model: 'parent' } })
   f.values.set('preference-defaults-v1', { version: 2, value: { ...initial.preferences, mode: 'subagent', model: 'second' } })
   on('prompt.submit', (_, e) => ({ text: e.text }))
-  for (const [id, mode, model] of [['fork', 'full', 'parent'], ['resume', 'subagent', 'second'], ['side-chat', 'never', null]] as const) {
-    f.env.CLAUDE_CODE_LAUNCHED_BY_SESSION_IDS = id === 'fork' ? parent : undefined
-    f.env.CLAUDE_CODE_SIDE_CHAT = id === 'side-chat' ? '1' : undefined
+  for (const [id, source, side, mode, model] of [
+    ['fork', parent, undefined, 'full', 'parent'],
+    ['linked-side', parent, '1', 'full', 'parent'],
+    ['resume', undefined, undefined, 'subagent', 'second'],
+    ['unlinked-side', undefined, '1', 'never', null],
+  ] as const) {
+    f.env.CLAUDE_CODE_LAUNCHED_BY_SESSION_IDS = source
+    f.env.CLAUDE_CODE_SIDE_CHAT = side
     f.session(id)
     await $.classic.SessionStart({ source: 'resume', session_id: id })
     const ui = await mount($)

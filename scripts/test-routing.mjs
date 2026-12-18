@@ -103,6 +103,7 @@ try {
   await chat(['/compact'], { resume: await copy(), parent: `${crypto.randomUUID()},${parent},unknown` })
   assert.deepEqual([...new Set(requests)], ['Claude'])
   requests.length = 0
+  // Without a parent ID a side chat starts Off, even when new chats use Full.
   await chat(['side', '/ollama model side:cloud', '/ollama full', 'switch'], { resume: await copy(), side: true })
   assert.deepEqual(requests, ['Claude', 'side:cloud'])
   console.log('CLI routing passed')

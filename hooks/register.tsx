@@ -65,7 +65,9 @@ async function refresh($: EngineInterface, reason: 'session' | 'picker' | 'endpo
 
 async function openSettings($: EngineInterface, view: 'desktop' | 'settings' | 'model') {
   await updateView($, current => ({ ...current, settingsOpen: true, openMenu: view === 'model' ? { key: 'model' } : null }))
-  if (view !== 'settings') void refresh($, 'picker').catch(() => undefined)
+  // Desktop and /ollama model show the list immediately. In terminal settings,
+  // setOpenMenu refreshes it when the user expands Model, before any search.
+  if (view === 'desktop' || view === 'model') void refresh($, 'picker').catch(() => undefined)
   // Subagents waits until settings open to look up the selected model's effort options.
   const { owner, preferences, modelWindow, endpoint, route: { mode, model } } = await getChat($, 'cached')
   if (mode === 'subagent' &&
