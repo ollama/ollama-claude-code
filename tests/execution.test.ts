@@ -324,23 +324,26 @@ test('ambiguous fork requests cannot fall through to Claude while routing is ena
   }
 })
 
-test('a worker keeps its own history until the matching turn completes', async () => {
-  for (const duringCallback of [false, true]) {
+test('a reused worker ID picks up new settings and ignores late completion of its prior turn', async () => {
+  for (const prior of ['failed', 'answered', 'completing']) {
     const f = fixture('subagent', true)
     const agentId = `${f.id}-worker`
-    const old = `${f.id}-failed`
+    const old = `${f.id}-old`
     const replacement = `${f.id}-next`
-    f.respond = () => ({ value: { ...ok.value, status: 503, ok: false } })
-    await f.step(old, 'claude-native', async model => {
-      expect((await f.send(model, undefined, agentId)).deny).toContain('HTTP 503')
-    }, agentId)
-    f.stored.set(`preferences:${f.id}`, { version: 1, value: { ...f.preferences, model: 'replacement' } })
-    f.respond = () => ok
+    if (prior === 'failed') {
+      f.respond = () => ({ value: { ...ok.value, status: 503, ok: false } })
+      await f.step(old, 'claude-native', async model => {
+        expect((await f.send(model, undefined, agentId)).deny).toContain('HTTP 503')
+      }, agentId)
+      f.respond = () => ok
+    } else await f.run({ turnId: old, agentId })
+    f.preferences.model = 'replacement'
     const send = () => f.step(replacement, 'claude-native', async model => {
-      if (!duringCallback) await f.finish(old, agentId)
+      expect((await readView(f.engine)).workers ?? []).toEqual([])
+      if (prior !== 'completing') await f.finish(old, agentId)
       await f.send(model, undefined, agentId)
     }, agentId)
-    if (duringCallback) await f.finish(old, agentId, 'answer', send)
+    if (prior === 'completing') await f.finish(old, agentId, 'answer', send)
     else await send()
     expect(bodyOf(f.sent[1]).model).toBe('replacement')
     await f.run({ turnId: replacement, agentId, index: 1, body: continuation() })

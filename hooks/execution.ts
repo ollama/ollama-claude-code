@@ -110,6 +110,14 @@ function historyKey(sessionId: string, loop: string): string {
   return JSON.stringify([sessionId, loop])
 }
 
+async function releaseRun($: EngineInterface, run: Run, agentId?: string) {
+  if (agentId && run.turnId) {
+    history.delete(historyKey(run.sessionId, agentId))
+    await updateWorker($, agentId, run.turnId)
+  }
+  if (run.connection) await releaseWindow($, run).catch(() => undefined)
+}
+
 // Request data lives only in memory. /clear and /resume can keep this process
 // running, so release the old chat here. Active workers finish independently.
 export function forgetChat(sessionId: string): void {
@@ -228,7 +236,8 @@ export async function* executionStep($: EngineInterface, e: Parameters<Hook<'tur
   const runs = e.agentId ? agents : turns
   const id = e.agentId ?? e.turnId
   let run = runs.get(id)
-  if (!run || run.failure && run.turnId && run.turnId !== e.turnId) {
+  // A worker ID can be reused before the previous turn completes.
+  if (!run || run.turnId && run.turnId !== e.turnId) {
     if (!e.agentId) noticeRevision++
     const fresh = await snapshot($, e.model, !!e.agentId, e.agentId)
     // A spawn or another step may have captured this worker during the lookup.
@@ -240,14 +249,17 @@ export async function* executionStep($: EngineInterface, e: Parameters<Hook<'tur
       fresh.forked = run ? run.forked : !!e.agentId
       fresh.workflow = run?.workflow
       fresh.resolvedModel = run?.resolvedModel
+      fresh.turnId = e.turnId
       runs.set(id, fresh)
-      if (run) await releaseWindow($, run).catch(() => undefined)
+      if (existing) {
+        existing.retired = true
+        await releaseRun($, existing, e.agentId)
+      }
       run = fresh
     }
   }
-  if (run.turnId !== e.turnId) run.routing = undefined
   if (run.previousWorker?.turnId !== e.turnId) run.previousWorker = undefined
-  run.turnId = e.turnId
+  run.turnId ??= e.turnId
   // A fallback can change the host's model between steps of the same turn.
   run.stepModel = e.model
   if (e.model === 'default' && !run.worker) run.resolvedModel = await $.session.model().catch(() => undefined)
@@ -339,12 +351,9 @@ export async function executionComplete($: EngineInterface, e: Parameters<Hook<'
       runs.delete(id)
       const loop = agent ?? MAIN
       if (inFlight.get(loop) === run) inFlight.delete(loop)
-      const key = historyKey(run.sessionId, loop)
-      const entry = history.get(key)
-      if (agent) {
-        history.delete(key)
-        await updateWorker($, agent, e.turnId)
-      } else if (entry?.turnId === e.turnId) {
+      const key = historyKey(run.sessionId, MAIN)
+      const entry = agent ? undefined : history.get(key)
+      if (entry?.turnId === e.turnId) {
         entry.rows = undefined
         entry.turnId = undefined
         if (!completed || e.reason !== 'answer' || e.isAborted || run.request !== 'accepted' || run.failure) {
@@ -355,7 +364,7 @@ export async function executionComplete($: EngineInterface, e: Parameters<Hook<'
           if (reply?.role === 'assistant') entry.replyUuid = reply.uuid
         }
       }
-      if (run.connection) await releaseWindow($, run).catch(() => undefined)
+      await releaseRun($, run, agent)
     }
   }
 }
