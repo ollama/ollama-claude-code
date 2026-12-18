@@ -6,7 +6,7 @@ import { getConnection, prepareRequest, OllamaConnectionError, OllamaRequestErro
 import type { Connection } from './ollama'
 import { matchingReply, toOllamaBody, toolResultsMatch, withoutUnsignedThinking } from './route'
 import { captureWindow, releaseWindow } from './window'
-import { isOllamaModel } from './models'
+import { allowNativeModel } from './models'
 import { redactResponseBody } from './diagnostics'
 
 type Fetch = Parameters<Hook<'http.fetch'>>
@@ -50,7 +50,7 @@ const compactions = new Map<string, Run>()
 const history = new Map<string, HistoryEntry>()
 let noticeRevision = 0
 const MAIN = 'main'
-const OUTSIDE_STEP = 'Claude Code requested an Ollama model outside an active inference step.'
+const OUTSIDE_STEP = 'Cannot verify this model outside an active inference step. Choose a Claude model with /model.'
 const CHOOSE_NATIVE = 'Choose a Claude model with /model for native requests.'
 const INVALID_CONNECTION = 'Could not read the Ollama connection settings. Check the address in Settings → Advanced.'
 const PARTIAL_REQUEST = 'Claude Code sent only part of this conversation.'
@@ -382,12 +382,13 @@ function workerRouteChanged(run: Run): boolean {
 
 // A thrown hook can let the host continue with the original request.
 // Check the fields used to classify requests before touching either route.
-function messageBody(raw: string): Body | undefined {
+function messageBody(raw: string, modelOnly = false): Body | undefined {
   let body: Body
   try { body = JSON.parse(raw) } catch { return }
   if (!body || typeof body !== 'object' || Array.isArray(body)) return
   const { model, thread, tools, system, messages } = body
   if (model !== undefined && typeof model !== 'string') return
+  if (modelOnly) return { model }
   if (thread !== undefined && (!thread || typeof thread !== 'object' || Array.isArray(thread))) return
   if (messages !== undefined && (!Array.isArray(messages) || messages.some(row => !row ||
     (typeof row.content !== 'string' && (!Array.isArray(row.content) || row.content.some(block => !block)))))) return
@@ -396,12 +397,6 @@ function messageBody(raw: string): Body | undefined {
   if (system !== undefined && typeof system !== 'string' && (!Array.isArray(system) || system.some(block =>
     !block || typeof block !== 'object' || (block.text !== undefined && typeof block.text !== 'string')))) return
   return body
-}
-
-async function nativeRequest(e: Fetch[1], next: Fetch[2], body: Body, rewrite = false): ReturnType<Fetch[2]> {
-  if (body.model === 'default') return { deny: CHOOSE_NATIVE }
-  const cleaned = withoutUnsignedThinking(body)
-  return next(cleaned || rewrite ? { ...e, init: { ...e.init, body: cleaned ?? JSON.stringify(body) } } : e)
 }
 
 export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetch[2]) {
@@ -423,22 +418,24 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
   const idle = !run ? await readView($).catch(() => undefined) : undefined
   const passthrough = run ? run.passthrough && !run.previousWorker && !run.ollamaThread
     : idle?.preferences.enabled === false && !idle.ollamaThread && !idle.workers?.length && !!loop
-  // Ordinary Claude turns never need to parse, rewrite or retain a request.
-  if (passthrough && run?.stepModel.startsWith('claude-')) return next(e)
-  const body = messageBody(e.init.body)
+  // The wire model can differ from the step, especially during compaction.
+  const body = messageBody(e.init.body, passthrough)
   if (!body) {
     if (run?.failure) return { deny: run.failure }
-    return run?.model ? fail($, run, 'preparation', 'The request body is invalid.') : next(e)
+    return run?.model ? fail($, run, 'preparation', 'The request body is invalid.') : { deny: CHOOSE_NATIVE }
   }
 
-  // Protect stale Ollama picker entries even outside a routed step.
-  if (!run?.model && !run?.failure && body.model && !body.model.startsWith('claude-')) {
-    if (body.model === 'default') return { deny: CHOOSE_NATIVE }
-    if (await isOllamaModel($, body.model).catch(() => true)) {
+  async function nativeRequest(request: Body, rewrite = false): ReturnType<Fetch[2]> {
+    const { model } = request
+    if (!model || model === 'default') return { deny: CHOOSE_NATIVE }
+    if (!await allowNativeModel($, e.url, model).catch(() => false)) {
       return { deny: !run ? OUTSIDE_STEP : compacting ? 'Ollama routing is off. ' + CHOOSE_NATIVE : CHOOSE_NATIVE }
     }
+    if (passthrough) return next(e)
+    const cleaned = withoutUnsignedThinking(request)
+    return next(cleaned || rewrite ? { ...e, init: { ...e.init, body: cleaned ?? JSON.stringify(request) } } : e)
   }
-  if (passthrough) return next(e)
+  if (passthrough) return nativeRequest(body)
 
   // WebSearch includes empty lists that the native API rejects.
   const tools = body.tools ?? []
@@ -457,7 +454,7 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
   const side = beta.includes('auto-mode-classifier') || beta.includes('claude-code-side-query') ||
     headers['x-claude-code-request-class'] === 'auxiliary' || kind === 'followup-generation' || kind === 'summary-extraction' ||
     (!body.thread && tools.length > 0 && tools.every(tool => tool.input_schema === undefined))
-  if (!tagged && side) return nativeRequest(e, next, body, changed)
+  if (!tagged && side) return nativeRequest(body, changed)
 
   if (!run) {
     if (agent && (!idle || idle.workers?.some(w => w.agentId === agent))) {
@@ -466,20 +463,20 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
     if (!loop && [...inFlight.values()].some(r => r.forked && (r.model || r.failure))) {
       return { deny: 'Cannot match this request to one subagent. Rerun the affected subagents separately.' }
     }
-    return nativeRequest(e, next, body, changed)
+    return nativeRequest(body, changed)
   }
 
   // WebFetch can ask a different model a bare question inside a step.
   // The billing header is optional and says nothing about request ownership.
   if (!compacting && !tools.length && !body.thread) {
     const expected = run.stepModel === 'default' && body.model !== 'default' ? run.resolvedModel || run.stepModel : run.stepModel
-    if (!matchesStepModel(body.model, expected)) return nativeRequest(e, next, body, changed)
+    if (!matchesStepModel(body.model, expected)) return nativeRequest(body, changed)
   }
   if (run.failure) return { deny: run.failure }
   if (workerRouteChanged(run)) return { deny: 'Ollama settings changed during this run. Rerun this subagent.' }
   if (run.request) return { deny: 'This Ollama request has already started and cannot be replayed. Start a new turn.' }
   if (!compacting && !matchesStepModel(body.model, run.stepModel)) {
-    return run.model ? fail($, run, 'routing', 'The conversation request did not match the active Claude Code step.') : next(e)
+    return run.model ? fail($, run, 'routing', 'The conversation request did not match the active Claude Code step.') : nativeRequest(body, changed)
   }
 
   if (run.model && !compacting) run.request = 'pending'
@@ -497,7 +494,7 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
   }
 
   if (!run.model) {
-    const response = await nativeRequest(e, next, whole, changed || whole !== body)
+    const response = await nativeRequest(whole, changed || whole !== body)
     if (!compacting && response.value?.ok && whole.thread?.type !== 'continue') await remember($, run, loop, whole)
     return response
   }

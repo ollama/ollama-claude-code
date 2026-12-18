@@ -873,10 +873,11 @@ test('concurrent and same-step retries cannot replay a stream or consume the nex
 test('Off passes Claude requests and retries through untouched, including native tools and side requests', async () => {
   const f = fixture('full', true)
   f.preferences.enabled = false
-  for (const model of ['claude-original', 'custom-provider']) {
+  for (const [model, provider] of [['claude-original', undefined], ['custom-provider', 'https://provider.example']] as const) {
+    f.engine.env.get = async key => key === 'ANTHROPIC_BASE_URL' ? provider : undefined
     const body = { model, messages: [{ role: 'assistant', content: [{ type: 'thinking' }] }],
       tools: [{ type: 'web_search_20250305', allowed_domains: [] }] }
-    const input = f.request(model, undefined, body)
+    const input = { ...f.request(model, undefined, body), url: provider ? provider + '/v1/messages' : native }
     const send = async () => {
       expect(await f.fetch(input)).toBe(ok)
       expect(f.sent.at(-1)).toBe(input)
@@ -891,11 +892,11 @@ test('Off passes Claude requests and retries through untouched, including native
 test('stale Ollama selections and unresolved aliases cannot reach Claude', async () => {
   const f = fixture()
   f.preferences.enabled = false
-  for (const name of [f.preferences.model, 'default']) {
+  for (const name of [f.preferences.model, 'uncached-model', 'default']) {
     await f.step(name, name, async model => { expect((await f.send(model)).deny).toContain('/model') })
     await f.finish(name)
   }
-  expect((await f.send(f.preferences.model)).deny).toContain('outside an active inference step')
+  expect((await f.send('previous:cloud')).deny).toContain('outside an active inference step')
   expect(f.sent).toEqual([])
   expect(f.logs.filter(log => log.to === 'transcript')).toEqual([])
 })
@@ -946,14 +947,14 @@ test('Full compacts a chat on a Claude model with Ollama while Subagents keeps i
   }
 })
 
-test('compaction of an Ollama-named chat with routing off is denied before either provider receives it', async () => {
+test('Off checks the actual compaction model even after losing the Ollama catalog', async () => {
   const f = fixture('full', true)
-  f.stored.set(`preferences:${f.id}`, { version: 1, value: { ...f.preferences, enabled: false } })
-  f.setSessionModel('ollama-model')
-  const { result, fetched } = await compact(f, { trigger: 'manual' }, () => f.fetch(compactionRequest(f.request('ollama-model'))))
+  f.preferences.enabled = false
+  const request = compactionRequest(f.request('previous:cloud'))
+  const { result, fetched } = await compact(f, { trigger: 'manual' }, () => f.fetch(request))
   expect(fetched?.deny).toContain('Ollama routing is off')
   expect(result.skip).toBeDefined()
-  const unannounced = await f.fetch(compactionRequest(f.request('ollama-model')))
+  const unannounced = await f.fetch(request)
   expect(unannounced.deny).toContain('outside an active inference step')
   expect(f.sent).toHaveLength(0)
 })
