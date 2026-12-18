@@ -512,25 +512,23 @@ test('saving an address replaces the old catalog and checks the selected model a
   await ui.unmount()
 })
 
-test('standalone forks and Desktop side chats start Off and accept prompts even with Full defaults', async ($, on) => {
+test('Desktop forks inherit the parent, ordinary resumes use defaults and unlinked side chats stay Off', async ($, on) => {
   const f = setup(on, initial, 'claude-desktop')
-  f.values.set('preference-defaults-v1', { version: 2, value: initial.preferences })
+  const parent = '11111111-1111-4111-8111-111111111111'
+  f.values.set(`preferences:${parent}`, { version: 2, value: initial.preferences })
+  f.values.set('preference-defaults-v1', { version: 2, value: { ...initial.preferences, mode: 'subagent' } })
   on('prompt.submit', (_, e) => ({ text: e.text }))
-  for (const id of ['orphan-fork', 'resume', 'side-chat']) {
+  for (const [id, mode] of Object.entries({ fork: 'full', resume: 'subagent', 'side-chat': 'never' })) {
+    f.env.CLAUDE_CODE_LAUNCHED_BY_SESSION_IDS = id === 'fork' ? parent : undefined
     f.env.CLAUDE_CODE_SIDE_CHAT = id === 'side-chat' ? '1' : undefined
     f.session(id)
-    await $.classic.SessionStart({ source: id === 'orphan-fork' ? 'fork' : 'resume', session_id: id })
+    await $.classic.SessionStart({ source: 'resume', session_id: id })
     const ui = await mount($)
-    expect((await ui.find({ key: 'compact-mode' }))?.props.value).toBe(id === 'resume' ? '' : 'never')
+    expect((await ui.find({ key: 'compact-mode' }))?.props.value).toBe(mode)
     await ui.unmount()
-    const result = await $.prompt.submit(prompt)
-    if (id === 'resume') expect(result.drop).toContain('Choose a mode')
-    else expect(result.text).toBe('hello')
+    expect((await $.prompt.submit(prompt)).text).toBe('hello')
   }
-  expect(f.requests).toEqual([])
   expect(f.writes).toEqual([])
-  await command($, 'full')
-  expect(f.state().preferences).toMatchObject({ enabled: true, mode: 'full' })
 })
 
 for (const action of ['branch', 'clear'] as const) {

@@ -1,6 +1,6 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
-import type { ModelWindow, OllamaModel, ChatPreferences } from '../types'
+import type { ModelWindow, OllamaModel, SavedPreferences } from '../types'
 import { getConnection, OllamaConnectionError, OllamaRequestError, runningContext, showModel } from './ollama'
 import type { Connection } from './ollama'
 import { cachedModels } from './discovery'
@@ -149,7 +149,7 @@ export async function releaseWindow($: EngineInterface, run: object): Promise<vo
 
 type WindowOptions = {
   owner?: string
-  preferences?: ChatPreferences
+  preferences?: SavedPreferences
   connection?: Connection
   inspect?: boolean
   prepared?: WindowLookup

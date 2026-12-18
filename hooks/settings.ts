@@ -1,5 +1,5 @@
 import type { EngineInterface } from 'claude-code'
-import type { ChatPreferences, Mode, Thinking, Preferences, SavedPreferences } from '../types'
+import type { Mode, Thinking, Preferences, SavedPreferences } from '../types'
 
 const modeDefaults: Record<Mode, string> = { subagent: 'inkling-2-small:cloud', full: 'kimi-k3.1-pro:cloud' }
 
@@ -8,8 +8,8 @@ export const initial: SavedPreferences = { enabled: true, mode: 'subagent', mode
 
 // The UI, prompt checks and execution all interpret a chat the same way.
 // Off keeps the last model and effort available in settings.
-export function route(p: ChatPreferences) {
-  const mode = p.enabled === null ? 'choose' : p.enabled ? p.mode : 'off'
+export function route(p: SavedPreferences) {
+  const mode = p.enabled ? p.mode : 'off'
   const model = p.model ?? modeDefaults[p.mode]
   return { mode, model, main: mode === 'full' ? model : '', worker: p.enabled ? model : '' } as const
 }
@@ -121,7 +121,7 @@ export async function readPreferences($: EngineInterface, sessionId: string, kno
   finally { release() }
 }
 
-export async function savePreferences($: EngineInterface, sessionId: string, patch: Partial<Preferences>, seed?: ChatPreferences): Promise<SavedPreferences> {
+export async function savePreferences($: EngineInterface, sessionId: string, patch: Partial<Preferences>, seed?: SavedPreferences): Promise<SavedPreferences> {
   if (!object(patch) || Object.keys(patch).length === 0 || Object.keys(patch).some(field => !fields.includes(field as keyof Preferences))) {
     throw new Error('Invalid chat preference changes.')
   }
@@ -136,7 +136,7 @@ export async function savePreferences($: EngineInterface, sessionId: string, pat
     // replaced, even when this existing chat does not need them for seeding.
     const defaults = await readDefaults($)
     if (!await readStored($, sessionId)) {
-      await $.store.set(chatKey, { version: 2, value: seed ? { ...seed, enabled: seed.enabled ?? false } : defaults })
+      await $.store.set(chatKey, { version: 2, value: seed ?? defaults })
     }
     // Preserve unrelated field records, including edits from another process.
     // A patch is not a storage transaction: never roll back successful fields.

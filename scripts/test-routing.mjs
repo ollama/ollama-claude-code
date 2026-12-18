@@ -42,16 +42,17 @@ const server = createServer(async (req, res) => {
   res.end()
 })
 
-async function chat(prompts, side) {
+async function chat(prompts, { resume, parent, side } = {}) {
   const url = 'http://127.0.0.1:' + server.address().port
   const child = spawn('claude', ['-p', '--plugin-dir', resolve('dist/ollama'), '--verbose', '--strict-mcp-config',
     '--setting-sources', 'user', '--input-format', 'stream-json', '--output-format', 'stream-json',
-    '--tools', 'Agent', '--allowedTools', 'Agent', '--max-turns', '4', ...(side ? ['--resume', side] : [])], {
+    '--tools', 'Agent', '--allowedTools', 'Agent', '--max-turns', '4', ...(resume ? ['--resume', resume] : [])], {
     cwd: home, timeout: 30000, stdio: ['pipe', 'pipe', 'inherit'],
     env: { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), DISABLE_AUTOUPDATER: '1',
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', CLAUDE_CODE_ENTRYPOINT: 'claude-desktop', CLAUDE_CODE_TETHER_LIVE: '1',
       CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1',
       CLAUDE_CODE_HOST_SESSION_ID: 'local_' + crypto.randomUUID(), CLAUDE_CODE_SIDE_CHAT: side ? '1' : undefined,
+      CLAUDE_CODE_LAUNCHED_BY_SESSION_IDS: parent,
       ANTHROPIC_BASE_URL: url + '/native', ANTHROPIC_API_KEY: 'fixture', OLLAMA_HOST: url },
   })
   const done = once(child, 'close')
@@ -64,6 +65,7 @@ async function chat(prompts, side) {
       const event = JSON.parse(line)
       if (event.type !== 'result') continue
       assert.equal(event.subtype, 'success', event.result)
+      if (prompts[index] === '/compact') assert.doesNotMatch(event.result, /Error during compaction/)
       if (!prompts[index].startsWith('/')) assert.equal(event.result, 'ok', prompts[index])
       session = event.session_id
       if (++index === prompts.length) child.stdin.end()
@@ -85,16 +87,23 @@ try {
     '/ollama subagent', 'delegate-once', '/ollama full', 'three', '/ollama off', 'four'])
   assert.deepEqual(requests, ['Claude', 'Claude', 'Claude', 'test:cloud', 'Claude', 'test:cloud', 'Claude'])
 
-  // Desktop copies the transcript to a new ID, then resumes it as a side chat.
+  // Desktop resumes a copy of the transcript for both forks and side chats.
   const projects = join(home, '.claude', 'projects')
   const file = (await readdir(projects, { recursive: true })).find(path => path.endsWith(parent + '.jsonl'))
   assert.ok(file, 'Claude did not create the parent transcript')
-  const side = crypto.randomUUID()
   const transcript = await readFile(join(projects, file), 'utf8')
-  await writeFile(join(projects, dirname(file), side + '.jsonl'), transcript.replaceAll(parent, side))
+  async function copy() {
+    const id = crypto.randomUUID()
+    await writeFile(join(projects, dirname(file), id + '.jsonl'), transcript.replaceAll(parent, id))
+    return id
+  }
   await chat(['/ollama full']) // Change the default in an unrelated chat.
   requests.length = 0
-  await chat(['side', '/ollama model side:cloud', '/ollama full', 'switch'], side)
+  // After /clear the saved choice may belong to an earlier CLI ID.
+  await chat(['/compact'], { resume: await copy(), parent: `${crypto.randomUUID()},${parent},unknown` })
+  assert.deepEqual([...new Set(requests)], ['Claude'])
+  requests.length = 0
+  await chat(['side', '/ollama model side:cloud', '/ollama full', 'switch'], { resume: await copy(), side: true })
   assert.deepEqual(requests, ['Claude', 'side:cloud'])
   console.log('CLI routing passed')
 } finally {

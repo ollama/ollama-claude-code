@@ -71,15 +71,15 @@ test('a stale callback owner is never attached to the currently open Desktop cha
   expect((await readPreferences($, 'unmapped-old-cli'))?.model).toBe('old-chat-edit')
 })
 
-test('a failed lookup on resume cannot switch the chat to another chat’s defaults', async () => {
+test('only missing settings fall back to defaults, and an explicit choice wins', async () => {
   const { engine, values, writes } = desktop()
   const key = 'chat-owner-v1:cli-before-clear'
   values.set(key, { owner: `desktop:${HOST_A}` })
   values.set('preference-defaults-v1', { version: 2, value: { ...chosen, mode: 'full' } })
-  await expect(getChat(engine, 'resume')).rejects.toThrow('saved chat identity')
+  await expect(getChat(engine)).rejects.toThrow('saved chat identity')
   expect(values.get(key)).toEqual({ owner: `desktop:${HOST_A}` })
   values.delete(key)
-  expect((await getChat(engine)).route.mode).toBe('choose')
+  expect((await getChat(engine)).route.mode).toBe('full')
   values.set('preferences:cli-before-clear', { version: 2, value: { ...chosen, enabled: false } })
   expect((await getChat(engine)).route.mode).toBe('off')
   expect(writes).toEqual([])
@@ -94,7 +94,7 @@ test('Desktop branches keep the parent selection when the host ID and defaults c
     const before = f.writes.length
     const finish = await prepareBranch(f.engine, 'cli-before-clear')
     f.move('child', HOST_B)
-    expect((await getChat(f.engine, 'fork')).preferences).toEqual(original)
+    expect(await getPreferences(f.engine)).toEqual(original)
     finish()
     expect(await getPreferences(f.engine)).toEqual(original)
     expect(f.writes).toHaveLength(before)

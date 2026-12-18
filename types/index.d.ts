@@ -11,8 +11,6 @@ export type Preferences = {
 }
 
 export type SavedPreferences = Omit<Preferences, 'model'> & { model: string | null }
-// Only a resumed chat without a saved provider can be undecided.
-export type ChatPreferences = Omit<SavedPreferences, 'enabled'> & { enabled: boolean | null }
 
 export type OllamaModel = {
   name: string
@@ -33,7 +31,7 @@ export type WorkerRoute = { agentId: string; turnId: string; model: string; endp
 
 export type ViewState = {
   owner?: string
-  preferences: ChatPreferences
+  preferences: SavedPreferences
   models: OllamaModel[]
   connectionIssue?: string
   routingWarning?: { turnId: string; model: string; worker: boolean }

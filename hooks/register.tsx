@@ -3,7 +3,7 @@ import { route } from './settings'
 import type { OllamaModel, Preferences, ViewState } from '../types'
 import { getConnection, OllamaConnectionError, saveConnection, showModel } from './ollama'
 import { cachedModels, loadModels } from './discovery'
-import { atEndpoint, CHOOSE_MODE, endChat, getChat, notice, prepareBranch, readView, saveChat, updateView } from './runtime'
+import { atEndpoint, endChat, getChat, notice, prepareBranch, readView, saveChat, updateView } from './runtime'
 import { modeLabels, renderUI } from './ui'
 import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, forgetChat, recordResponse } from './execution'
 import { lookupWindow, refreshConfiguredWindow, resetWindows, saveModelWindow } from './window'
@@ -30,15 +30,15 @@ function pickerRows(current: ViewState, models: OllamaModel[]): OllamaModel[] {
   return selected ? [selected, ...models.filter(row => row.name !== selected.name)] : models
 }
 
-async function refresh($: EngineInterface, reason: 'session' | 'fork' | 'resume' | 'picker' | 'endpoint' = 'session') {
+async function refresh($: EngineInterface, reason: 'session' | 'picker' | 'endpoint' = 'session') {
   const owner = await $.session.id()
   // session.start can dispatch classic.SessionStart inside next().
   if (reason === 'session' && owner === refreshedSession) return
-  const starting = reason !== 'picker' && reason !== 'endpoint'
+  const starting = reason === 'session'
   const version = ++refreshVersion
   if (starting) refreshedSession = owner
   try {
-    if (starting) await getChat($, reason === 'session' ? undefined : reason)
+    if (starting) await getChat($)
     const connection = await getConnection($)
     if (version !== refreshVersion || await $.session.id() !== owner) return
     await updateView($, current => {
@@ -78,7 +78,6 @@ async function persist($: EngineInterface, patch: Partial<Preferences>, owner?: 
   const chat = await getChat($, 'cached')
   const id = chat.owner
   if (owner !== undefined && owner !== id) return chat
-  if (!('enabled' in patch) && chat.route.mode === 'choose') throw new Error(CHOOSE_MODE)
   const selection = patch.model ? ++selectionVersion : undefined
   const connection = patch.model ? await getConnection($) : undefined
   const prepared = connection && patch.model ? await lookupWindow($, connection, patch.model) : undefined
@@ -156,7 +155,7 @@ export const register: Register = on => {
   on('classic.SessionStart', async ($, e, next) => {
     if (await isLaunched($)) return next(e)
     const result = await next(e)
-    await refresh($, e.source === 'fork' || e.source === 'resume' ? e.source : 'session')
+    await refresh($)
     return result
   })
 
@@ -202,7 +201,6 @@ export const register: Register = on => {
       if (await $.env.get('CLAUDE_CODE_ENTRYPOINT') === 'claude-desktop') return {}
       const { mode, model } = saved.route
       if (command === 'model') return { text: `Ollama model · ${model}`, isTextDisplayOnly: true }
-      if (mode === 'choose') throw new Error(CHOOSE_MODE)
       if (mode === 'off') return { text: 'Ollama off · Claude runs this chat and its subagents.', isTextDisplayOnly: true }
       return { text: `Ollama · ${modeLabels[mode]} · ${model}`, isTextDisplayOnly: true }
     } catch (error) { return { text: message(error), isTextDisplayOnly: true, exitCode: 1 } }
@@ -212,8 +210,7 @@ export const register: Register = on => {
     if (await isLaunched($)) return next(e)
     if (e.isMeta || e.command || !(['composer', 'bridge', 'sdk'].includes(e.origin.kind) || e.origin.kind === 'plugin' && e.origin.asUser)) return next(e)
     const chat = await getChat($)
-    const { mode, main } = chat.route
-    if (mode === 'choose') return { drop: CHOOSE_MODE }
+    const { main } = chat.route
     // Validate new uploads before the host merges them with earlier images.
     if (main && e.attachments?.some(item => item.type === 'image')) {
       const model = await getConnection($).then(connection => showModel($, connection, main)).catch(() => undefined)

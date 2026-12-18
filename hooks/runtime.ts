@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
 import { initial, readDefaults, readPreferences, route, savePreferences } from './settings'
-import type { ChatPreferences, Preferences, ViewState } from '../types'
+import type { Preferences, SavedPreferences, ViewState } from '../types'
 
 const empty: ViewState = {
   owner: '',
@@ -10,8 +10,10 @@ const empty: ViewState = {
 }
 const view = atom({ plugin: 'ollama', key: 'view' } as const, empty, { shape: 'view-v2' })
 
+const sessionIdPattern = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/
+const desktopPrefix = 'desktop:local_'
 function desktopOwner(value: unknown): value is string {
-  return typeof value === 'string' && /^desktop:local_[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(value)
+  return typeof value === 'string' && value.startsWith(desktopPrefix) && sessionIdPattern.test(value.slice(desktopPrefix.length))
 }
 
 // Desktop keeps a logical chat while /clear replaces its CLI process. Only
@@ -31,17 +33,36 @@ export async function preferenceOwner($: EngineInterface, sessionId: string, sav
   return owner
 }
 
-export const CHOOSE_MODE = 'Choose a mode to resume this chat with /ollama off, /ollama subagent or /ollama full.'
+async function savedPreferences($: EngineInterface, id: string, knownEmpty = false) {
+  const owner = await preferenceOwner($, id)
+  return await readPreferences($, owner, knownEmpty) ??
+    (owner !== id ? readPreferences($, id, knownEmpty) : undefined)
+}
+
+// Desktop resumes a copy for a fork. After /clear, an earlier CLI ID can
+// be the one that maps to the parent's saved Desktop settings.
+async function startingPreferences($: EngineInterface, id: string) {
+  if (await $.env.get('CLAUDE_CODE_ENTRYPOINT') === 'claude-desktop') {
+    const parents = await $.env.get('CLAUDE_CODE_LAUNCHED_BY_SESSION_IDS')
+    for (const candidate of parents?.split(',') ?? []) {
+      if (candidate === id || !sessionIdPattern.test(candidate)) continue
+      const saved = await savedPreferences($, candidate)
+      if (saved) return saved
+    }
+    if (await $.env.get('CLAUDE_CODE_SIDE_CHAT') === '1') return { ...initial, enabled: false }
+  }
+  return readDefaults($)
+}
 
 // One selection for the active chat. The host mirrors it for redraws and
 // plugin reloads. Only explicit edits go to the durable store.
-function selection(preferences: ChatPreferences) {
+function selection(preferences: SavedPreferences) {
   return { preferences, route: route(preferences) }
 }
 
-type Chat = { id: string; source?: 'resume' | 'fork'; selected?: ReturnType<typeof selection>; stored?: boolean }
+type Chat = { id: string; selected?: ReturnType<typeof selection>; stored?: boolean }
 let active: Chat | undefined
-let parent: { id: string; preferences: ChatPreferences; once: boolean } | undefined
+let parent: { id: string; preferences: SavedPreferences; once: boolean } | undefined
 
 export async function prepareBranch($: EngineInterface, id: string, once = false) {
   if (once && parent?.id === id) return () => {}
@@ -55,33 +76,23 @@ export function endChat(id: string) {
   if (active?.id === id) active = undefined
 }
 
-export async function getChat($: EngineInterface, source?: 'fork' | 'resume' | 'cached') {
+export async function getChat($: EngineInterface, source?: 'cached') {
   const id = await $.session.id()
-  if (source === 'fork' || source === 'resume') active = { id, source }
-  else if (active?.id !== id) active = { id }
+  if (active?.id !== id) active = { id }
   const chat = active
-  // A hot reload can leave the previous build's unsaved choice in the host.
-  const previous: ViewState & { seed?: ChatPreferences; needsMode?: boolean } = await read($, view).catch(() => empty)
+  const previous = await read($, view).catch(() => empty)
   const state = forSession(previous, id)
   if (source === 'cached' && chat.selected) return { ...state, owner: id, ...chat.selected }
 
-  const owner = await preferenceOwner($, id)
-  const knownEmpty = chat.stored === false
-  const saved = await readPreferences($, owner, knownEmpty) ??
-    (owner !== id ? await readPreferences($, id, knownEmpty) : undefined)
+  const saved = await savedPreferences($, id, chat.stored === false)
   chat.stored = !!saved
   let preferences = saved ?? chat.selected?.preferences
   if (parent && parent.id !== id) {
-    if (chat.source !== 'resume') preferences ??= parent.preferences
+    preferences ??= parent.preferences
     if (parent.once) parent = undefined
   }
-  if (!preferences) {
-    // Desktop starts a side chat by resuming a copy. Treat it as a fork,
-    // even when only the native startup hook runs.
-    if (chat.source === 'fork' || await $.env.get('CLAUDE_CODE_SIDE_CHAT') === '1') preferences = { ...initial, enabled: false }
-    else if (chat.source === 'resume' || previous.owner === id && previous.needsMode) preferences = { ...initial, enabled: null }
-    else preferences = previous.owner === id ? previous.seed ?? previous.preferences : await readDefaults($)
-  }
+  if (previous.owner === id && previous.preferences.enabled != null) preferences ??= previous.preferences
+  preferences ??= await startingPreferences($, id)
   if (active !== chat || id !== await $.session.id()) throw new Error('Chat changed while reading settings.')
   if (preferences !== chat.selected?.preferences) chat.selected = selection(preferences)
   // The host forbids reactive writes during a render.
@@ -91,7 +102,7 @@ export async function getChat($: EngineInterface, source?: 'fork' | 'resume' | '
   return { ...state, owner: id, ...chat.selected }
 }
 
-export async function saveChat($: EngineInterface, id: string, patch: Partial<Preferences>, seed: ChatPreferences) {
+export async function saveChat($: EngineInterface, id: string, patch: Partial<Preferences>, seed: SavedPreferences) {
   const owner = await preferenceOwner($, id, true)
   try {
     const preferences = await savePreferences($, owner, patch, seed)

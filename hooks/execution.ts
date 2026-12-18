@@ -1,7 +1,7 @@
 import type { EngineInterface, Hook, HttpResponse } from 'claude-code'
 import type { OllamaModel, Thinking, WorkerRoute } from '../types'
 import { route } from './settings'
-import { atEndpoint, CHOOSE_MODE, getChat, readView, updateView } from './runtime'
+import { atEndpoint, getChat, readView, updateView } from './runtime'
 import { getConnection, prepareRequest, OllamaConnectionError, OllamaRequestError } from './ollama'
 import type { Connection } from './ollama'
 import { matchingReply, toOllamaBody, toolResultsMatch, withoutUnsignedThinking } from './route'
@@ -156,7 +156,6 @@ async function snapshot($: EngineInterface, stepModel: string, worker: boolean, 
       failure: 'Could not confirm the Ollama settings for this chat. Check the settings and retry.' }
   }
   const { mode, main, worker: workerModel } = view.route
-  if (mode === 'choose') return { sessionId, stepModel, worker, model: '', failure: CHOOSE_MODE }
   const model = worker ? workerModel : main
   const effort = worker ? view.preferences.subagentEffort : view.preferences.fullEffort
   const run: Run = {
