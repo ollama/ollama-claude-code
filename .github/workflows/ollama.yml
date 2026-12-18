@@ -1,0 +1,39 @@
+name: Ollama
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review, synchronize]
+
+# The action reads the diff through the pull requests API without checking out code.
+permissions:
+  pull-requests: write
+
+jobs:
+  review:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.type == 'User' &&
+      !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ollama/ollama-action@8f57b0b7ec93e897507f05f016c188c762b25669 # v0.1.2
+        with:
+          ollama_api_key: ${{ secrets.OLLAMA_API_KEY }}
+          prompt: |
+            Look for bugs and regressions. Check that chats and subagents use
+            the intended model after switching modes or resuming a session.
+
+  security:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.type == 'User' &&
+      !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ollama/ollama-action@8f57b0b7ec93e897507f05f016c188c762b25669 # v0.1.2
+        with:
+          ollama_api_key: ${{ secrets.OLLAMA_API_KEY }}
+          model: glm-5.4
+          prompt: |
+            Report only security and privacy issues. Check whether API keys or
+            private prompts can leak into logs or reach an unintended host.
