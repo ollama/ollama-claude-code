@@ -47,7 +47,7 @@ test('choosing the suggested model pins it across mode changes and older session
   expect((await savePreferences($, 'next', { mode: 'subagent' })).model).toBe(kimi)
 })
 
-test('reading per-mode settings leaves them untouched until the user selects one model', async () => {
+test('switching modes keeps the current model from older per-mode settings without writing on read', async () => {
   const { engine, values, writes } = storage()
   const legacy = { enabled: false, mode: 'full', full: 'old-main', subagent: 'old-worker', fullEffort: 'high', subagentEffort: 'low' }
   values.set('preferences:old', { version: 1, value: legacy })
@@ -57,7 +57,10 @@ test('reading per-mode settings leaves them untouched until the user selects one
   expect(await readPreferences(engine, 'old')).toEqual({ enabled: false, mode: 'subagent', model: 'edited-worker', fullEffort: 'high', subagentEffort: 'low' })
   expect(await readDefaults(engine)).toMatchObject({ enabled: false, model: 'old-main' })
   expect(writes).toEqual([])
-  expect((await savePreferences(engine, 'old', { mode: 'full' })).model).toBe('old-main')
+  expect((await savePreferences(engine, 'old', { mode: 'full' })).model).toBe('edited-worker')
+  expect((await readPreferences(engine, 'old'))?.model).toBe('edited-worker')
+  expect((await readDefaults(engine)).model).toBe('edited-worker')
+  expect(values.get('preferences:old')).toEqual({ version: 1, value: legacy })
   await savePreferences(engine, 'old', { model: 'shared-choice' })
   await savePreferences(engine, 'old', { mode: 'subagent' })
   expect((await readPreferences(engine, 'old'))?.model).toBe('shared-choice')

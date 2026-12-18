@@ -86,7 +86,7 @@ function envelope(value: unknown, allowV2 = false): { version: 1 | 2; value: unk
 
 // A save creates the base before any field. Check for orphaned fields on
 // first load and before writes, then just watch for a base in untouched chats.
-async function readStored($: EngineInterface, sessionId: string, knownEmpty = false): Promise<SavedPreferences | undefined> {
+async function readStored($: EngineInterface, sessionId: string, knownEmpty = false): Promise<StoredPreferences | undefined> {
   const base = key(sessionId)
   const saved = await $.store.get(base)
   if (saved === undefined && knownEmpty) return
@@ -103,7 +103,7 @@ async function readStored($: EngineInterface, sessionId: string, knownEmpty = fa
     const edit = typeof decoded === 'string' ? decoded.trim() : decoded
     if (edit !== '') Object.assign(record.value, { [field]: edit })
   }
-  return record && chatPreferences(record.value)
+  return record?.value
 }
 
 export async function readDefaults($: EngineInterface): Promise<SavedPreferences> {
@@ -117,7 +117,10 @@ export async function readDefaults($: EngineInterface): Promise<SavedPreferences
 
 export async function readPreferences($: EngineInterface, sessionId: string, knownEmpty = false) {
   const release = await lock(key(sessionId))
-  try { return await readStored($, sessionId, knownEmpty) }
+  try {
+    const stored = await readStored($, sessionId, knownEmpty)
+    return stored && chatPreferences(stored)
+  }
   finally { release() }
 }
 
@@ -126,6 +129,7 @@ export async function savePreferences($: EngineInterface, sessionId: string, pat
     throw new Error('Invalid chat preference changes.')
   }
   // Capture and validate the complete edit before waiting or writing anything.
+  const { mode, model } = patch
   const edits = fields.filter(field => Object.hasOwn(patch, field)).map(field => ({ field, value: patch[field] }))
   if (edits.some(({ field, value }) => !validField(field, value) || field === 'model' && typeof value === 'string' && !value.trim())) throw new Error('Invalid chat preference changes.')
   const chatKey = key(sessionId)
@@ -135,8 +139,14 @@ export async function savePreferences($: EngineInterface, sessionId: string, pat
     // Validate the default record before any write: damaged values are never
     // replaced, even when this existing chat does not need them for seeding.
     const defaults = await readDefaults($)
-    if (!await readStored($, sessionId)) {
+    const current = await readStored($, sessionId)
+    if (!current) {
       await $.store.set(chatKey, { version: 2, value: seed ?? defaults })
+    } else if (mode && mode !== current.mode && !model && !current.model) {
+      // Older chats can have two picks. Save the visible one before changing modes.
+      const selected = current[current.mode]?.trim()
+      const other = current[mode]?.trim()
+      if (selected && other && selected !== other) edits.unshift({ field: 'model', value: selected })
     }
     // Preserve unrelated field records, including edits from another process.
     // A patch is not a storage transaction: never roll back successful fields.
@@ -152,10 +162,11 @@ export async function savePreferences($: EngineInterface, sessionId: string, pat
     }
     // Re-read rather than publishing an optimistic merge; unrelated durable
     // field edits must be included and damaged records must not be hidden.
-    let result: SavedPreferences | undefined
-    try { result = await readStored($, sessionId) }
+    let stored: StoredPreferences | undefined
+    try { stored = await readStored($, sessionId) }
     catch { throw new Error('Chat changes were saved, but could not be read back. Defaults are unchanged. Reload this chat and try again.') }
-    if (!result) throw new Error('Chat changes were saved, but the chat record is now missing. Defaults are unchanged. Reload this chat and try again.')
+    if (!stored) throw new Error('Chat changes were saved, but the chat record is now missing. Defaults are unchanged. Reload this chat and try again.')
+    const result = chatPreferences(stored)
     try {
       await $.store.set(DEFAULTS_KEY, sharedRecord(result))
     } catch {
