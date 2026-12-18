@@ -16,7 +16,7 @@ jobs:
       !github.event.pull_request.draft
     runs-on: ubuntu-latest
     steps:
-      - uses: ollama/ollama-action@8f57b0b7ec93e897507f05f016c188c762b25669 # v0.1.2
+      - uses: ollama/ollama-action@41785dc09bc1920feeffff2d12fa22c340cc4158 # v0.1.3
         with:
           ollama_api_key: ${{ secrets.OLLAMA_API_KEY }}
           prompt: |
@@ -30,7 +30,7 @@ jobs:
       !github.event.pull_request.draft
     runs-on: ubuntu-latest
     steps:
-      - uses: ollama/ollama-action@8f57b0b7ec93e897507f05f016c188c762b25669 # v0.1.2
+      - uses: ollama/ollama-action@41785dc09bc1920feeffff2d12fa22c340cc4158 # v0.1.3
         with:
           ollama_api_key: ${{ secrets.OLLAMA_API_KEY }}
           model: glm-5.4
