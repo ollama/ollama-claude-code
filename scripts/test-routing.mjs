@@ -11,6 +11,7 @@ import { gunzipSync } from 'node:zlib'
 
 const home = await mkdtemp(join(tmpdir(), 'ollama-routing-'))
 const requests = []
+const routes = () => requests.map(request => request.provider)
 const server = createServer(async (req, res) => {
   const chunks = []
   for await (const chunk of req) chunks.push(chunk)
@@ -19,17 +20,19 @@ const server = createServer(async (req, res) => {
   const bytes = Buffer.concat(chunks)
   const body = JSON.parse(req.headers['content-encoding'] === 'gzip' ? gunzipSync(bytes) : bytes)
   const native = req.url.startsWith('/native/')
-  requests.push(native ? 'Claude' : body.model)
+  requests.push({ provider: native ? 'Claude' : body.model, body })
   if (!native) {
     assert.equal(req.headers['x-api-key'], undefined)
     assert.equal(req.headers.authorization, undefined)
     assert.equal(body.thread, undefined)
   }
-  const delegate = JSON.stringify(body.messages.at(-1)).includes('delegate-once')
-  const block = delegate ? { type: 'tool_use', id: 'toolu_test', name: 'Agent', input: {} } : { type: 'text', text: '' }
+  const last = body.messages.findLast(message => message.role === 'user')?.content
+  const delegate = JSON.stringify(last)?.includes('delegate-once')
+  const worker = last === 'child' || Array.isArray(last) && last.some(block => block.text === 'child')
+  const block = delegate ? { type: 'tool_use', id: 'toolu_test_' + requests.length, name: 'Agent', input: {} } : { type: 'text', text: '' }
   const delta = delegate
     ? { type: 'input_json_delta', partial_json: JSON.stringify({ subagent_type: 'general-purpose', description: 'Test', prompt: 'child', run_in_background: false }) }
-    : { type: 'text_delta', text: 'ok' }
+    : { type: 'text_delta', text: worker ? 'worker-ok' : 'ok' }
   res.writeHead(200, { 'content-type': 'text/event-stream' })
   const send = (type, data = {}) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`)
   send('message_start', { message: { id: 'msg_' + requests.length, type: 'message', role: 'assistant', model: body.model,
@@ -42,9 +45,10 @@ const server = createServer(async (req, res) => {
   res.end()
 })
 
-async function chat(prompts, { resume, parent, side } = {}) {
+async function chat(prompts, { resume, parent, side, shortThreads } = {}) {
   const url = 'http://127.0.0.1:' + server.address().port
-  const child = spawn('claude', ['-p', '--plugin-dir', resolve('dist/ollama'), '--verbose', '--strict-mcp-config',
+  const child = spawn('claude', ['-p', ...(shortThreads ? ['--plugin-dir', resolve('scripts/fixtures/threads')] : []),
+    '--plugin-dir', resolve('dist/ollama'), '--verbose', '--strict-mcp-config',
     '--setting-sources', 'user', '--input-format', 'stream-json', '--output-format', 'stream-json',
     '--tools', 'Agent', '--allowedTools', 'Agent', '--max-turns', '4', ...(resume ? ['--resume', resume] : [])], {
     cwd: home, timeout: 30000, stdio: ['pipe', 'pipe', 'inherit'],
@@ -65,6 +69,7 @@ async function chat(prompts, { resume, parent, side } = {}) {
       const event = JSON.parse(line)
       if (event.type !== 'result') continue
       assert.equal(event.subtype, 'success', event.result)
+      assert.ok(!event.is_error, event.result)
       if (prompts[index] === '/compact') assert.doesNotMatch(event.result, /Error during compaction/)
       if (!prompts[index].startsWith('/')) assert.equal(event.result, 'ok', prompts[index])
       session = event.session_id
@@ -80,12 +85,55 @@ async function chat(prompts, { resume, parent, side } = {}) {
   }
 }
 
+async function testModeSwitches() {
+  const kimi = 'kimi-k3.1-pro:cloud'
+  const inkling = 'inkling-2-small:cloud'
+  // In one chat, cover both directions between every pair of modes.
+  // Each row gives the mode, the parent model and its worker model.
+  const switches = [
+    ['full', kimi, kimi],
+    ['off', 'Claude', 'Claude'],
+    ['subagent', 'Claude', inkling],
+    ['full', kimi, kimi],
+    ['subagent', 'Claude', inkling],
+    ['off', 'Claude', 'Claude'],
+  ]
+  const prompts = ['/ollama off', 'before-switch']
+  for (const [i, [mode]] of switches.entries()) {
+    prompts.push(`/ollama ${mode}`)
+    if (i === 0) prompts.push('after-switch')
+    prompts.push(`delegate-once-${i}`)
+  }
+  await chat(prompts, { shortThreads: true })
+  assert.deepEqual(routes(), ['Claude', kimi, ...switches.flatMap(([, main, worker]) => [main, worker, main])])
+  if (requests[0].body.thread) {
+    assert.ok(requests.some(({ body }) => body.thread?.type === 'continue' && !body.system && !body.tools),
+      'Expected a native continuation without the repeated prompt and tools')
+  }
+  const second = requests[1].body
+  const conversation = second.messages.filter(m => m.role !== 'system')
+  assert.deepEqual(conversation.map(m => m.role), ['user', 'assistant', 'user'])
+  assert.match(JSON.stringify(conversation[0]), /before-switch/)
+  assert.match(JSON.stringify(conversation[2]), /after-switch/)
+  assert.ok(second.system.length && second.tools.some(tool => tool.name === 'Agent'))
+  for (let i = 2; i < requests.length; i += 3) {
+    const result = requests[i + 2].body.messages.findLast(m => m.role === 'user').content
+    const results = result.filter(block => block.type === 'tool_result')
+    assert.equal(results.length, 1)
+    assert.equal(results[0].tool_use_id, 'toolu_test_' + (i + 1))
+    assert.match(JSON.stringify(results[0].content), /worker-ok/)
+    assert.ok(!results[0].is_error)
+  }
+  requests.length = 0
+}
+
 try {
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
+  await testModeSwitches()
   const parent = await chat(['/ollama off', 'one', '/reload-plugins', 'two', '/ollama model test:cloud',
     '/ollama subagent', 'delegate-once', '/ollama full', 'three', '/ollama off', 'four'])
-  assert.deepEqual(requests, ['Claude', 'Claude', 'Claude', 'test:cloud', 'Claude', 'test:cloud', 'Claude'])
+  assert.deepEqual(routes(), ['Claude', 'Claude', 'Claude', 'test:cloud', 'Claude', 'test:cloud', 'Claude'])
 
   // Desktop resumes a copy of the transcript for both forks and side chats.
   const projects = join(home, '.claude', 'projects')
@@ -101,11 +149,11 @@ try {
   requests.length = 0
   // After /clear the saved choice may belong to an earlier CLI ID.
   await chat(['/compact'], { resume: await copy(), parent: `${crypto.randomUUID()},${parent},unknown` })
-  assert.deepEqual([...new Set(requests)], ['Claude'])
+  assert.deepEqual([...new Set(routes())], ['Claude'])
   requests.length = 0
   // Without a parent ID a side chat starts Off, even when new chats use Full.
   await chat(['side', '/ollama model side:cloud', '/ollama full', 'switch'], { resume: await copy(), side: true })
-  assert.deepEqual(requests, ['Claude', 'side:cloud'])
+  assert.deepEqual(routes(), ['Claude', 'side:cloud'])
   console.log('CLI routing passed')
 } finally {
   server.close()

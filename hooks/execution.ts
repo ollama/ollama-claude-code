@@ -135,12 +135,24 @@ function templateOnly({ system, tools }: Body, ollama = false): HistoryEntry {
   return { request: { system, tools }, ollama }
 }
 
+// A thread update can replace the system prompt and tools independently.
+// Without a prior template, the transcript alone supplies neither.
+function continuationTemplate(body: Body, before?: Body): Body | undefined {
+  const hasPrompt = typeof body.system === 'string' ? body.system.trim()
+    : body.system?.some(block => block.text?.trim() && !block.text.startsWith('x-anthropic-billing-header:'))
+  if (!before && (!hasPrompt || !Array.isArray(body.tools))) return
+  return { system: hasPrompt ? body.system : before?.system, tools: body.tools ?? before?.tools }
+}
+
 async function remember($: EngineInterface, run: Run, loop: string, body: Body): Promise<void> {
   if (run.retired) return
   const key = historyKey(run.sessionId, loop)
   const ollama = Boolean(run.model)
-  if (run.passthrough) history.delete(key)
-  else history.set(key, ollama ? { request: body, ollama, turnId: run.turnId, rows: [] } : templateOnly(body))
+  if (ollama) history.set(key, { request: body, ollama, turnId: run.turnId, rows: [] })
+  else {
+    const template = body.thread?.type === 'continue' ? continuationTemplate(body, history.get(key)?.request) : body
+    if (template) history.set(key, templateOnly(template))
+  }
   // Only the provider of the last main reply needs to survive a hot reload.
   if (loop !== MAIN || ollama === Boolean(run.ollamaThread)) return
   run.ollamaThread = ollama
@@ -457,7 +469,9 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
       }
     }
   }
-  if (passthrough) return nativeRequest(body, changed)
+  // Even in Off, a later switch to Full needs the main thread's system
+  // prompt and tools. Keep side requests and workers out of that template.
+  if (passthrough && (!run || run.worker || compacting || !body.thread)) return nativeRequest(body, changed)
 
   const beta = headers['anthropic-beta'] ?? ''
   const kind = headers['x-claude-1p-request-class']
@@ -505,7 +519,7 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
 
   if (!run.model) {
     const response = await nativeRequest(whole, changed || whole !== body)
-    if (!compacting && response.value?.ok && whole.thread?.type !== 'continue') await remember($, run, loop, whole)
+    if (!compacting && !run.worker && response.value?.ok && !next.signal.aborted) await remember($, run, loop, whole)
     return response
   }
   if (!run.connection) return fail($, run, 'connection', INVALID_CONNECTION)
@@ -518,23 +532,20 @@ async function continuation($: EngineInterface, run: Run, loop: string, body: Bo
   const added = body.messages ?? []
   const userUpdate = added.some(message => message.role === 'user') &&
     added.every(message => message.role === 'user' || message.role === 'system')
-  // A reload drops the in-memory prefix. Claude can still send the full system
-  // prompt and tools with a message delta. The transcript alone lacks both.
-  const hasPrompt = typeof body.system === 'string' ? body.system.trim()
-    : body.system?.some(block => block.text?.trim() && !block.text.startsWith('x-anthropic-billing-header:'))
+  const template = continuationTemplate(body, cached?.request)
+  if (!template) return PARTIAL_REQUEST
   if (!cached) {
-    if (!userUpdate || !hasPrompt || !Array.isArray(body.tools)) return PARTIAL_REQUEST
+    if (!userUpdate) return PARTIAL_REQUEST
     if (run.worker) {
       // Only resume this worker's own tool exchange on its original route.
       const results = added.some(row => row.role === 'user' && Array.isArray(row.content) && row.content.some(b => b.type === 'tool_result'))
       if (!run.previousWorker || loop === MAIN || !results) return PARTIAL_REQUEST
     }
   }
-  const entry = cached ?? templateOnly(body)
+  const entry = cached ?? templateOnly(template)
   const before = entry.request
-  // Continuations may replace the system prompt or tools independently.
   const complete = (messages: Body['messages']): Body => ({
-    ...body, system: hasPrompt ? body.system : before.system, tools: body.tools ?? before.tools, thread: undefined, messages,
+    ...body, ...template, thread: undefined, messages,
   })
   const sameTurn = entry.turnId !== undefined && entry.turnId === run.turnId
   const current = loop === MAIN && userUpdate && await continuesRememberedReply($, entry)

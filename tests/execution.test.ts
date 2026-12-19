@@ -371,6 +371,63 @@ test('Off and Subagents leave native continuations intact across a reload', asyn
   }
 })
 
+test('Off → Full → Off → Full keeps the current thread’s instructions, tools and conversation', async () => {
+  const f = fixture('subagent', true)
+  f.preferences.enabled = false
+  const system = [{ type: 'text', text: 'chat instructions' }]
+  const tools = [{ name: 'Agent', input_schema: {} }]
+  const first = { role: 'user', content: 'first message' }
+  const transcript = [first]
+  f.session.messages = async () => transcript
+  await f.run({ body: { thread: { type: 'create' }, system, tools, messages: [first] } })
+  await f.finish(f.id)
+
+  for (const [i, content] of ['follow-up', 'back to Claude', 'back to Ollama'].entries()) {
+    const turnId = `${f.id}-${i}`
+    f.preferences.enabled = i !== 1
+    f.preferences.mode = 'full'
+    const user = { role: 'user', content }
+    transcript.push({ role: 'assistant', content: `answer ${i}` }, user)
+    await f.run({ turnId, body: continuation([user]) })
+    await f.finish(turnId)
+    const sent = bodyOf(f.sent.at(-1))
+    expect(f.sent.at(-1)?.url).toBe(i === 1 ? native : ollama)
+    expect(sent.thread).toEqual(i === 1 ? { type: 'create' } : undefined)
+    expect(sent.system).toEqual(system)
+    expect(sent.tools).toEqual(tools)
+    expect(sent.messages).toEqual(transcript)
+  }
+  expect(f.sent).toHaveLength(4)
+  expect(f.writes).toEqual([])
+})
+
+test('Full inherits only the accepted main thread’s prompt and tool updates', async () => {
+  const f = fixture('subagent')
+  f.preferences.enabled = false
+  const tools = [{ name: 'Read', input_schema: {} }]
+  await f.run({ body: { thread: { type: 'create' }, system: 'old', tools: [], messages: [{ role: 'user', content: 'hello' }] } })
+  await f.finish(f.id)
+  await f.run({ turnId: 'off', body: { ...continuation(), system: 'updated' } })
+  await f.finish('off')
+  f.preferences.enabled = true
+  const update = { ...continuation(), tools, system: [{ type: 'text', text: 'x-anthropic-billing-header: test' }] }
+  await f.step('subagents', 'claude-native', async model => {
+    const request = f.request(model, undefined, update)
+    expect(await f.fetch(request)).toBe(ok)
+    expect(f.sent.at(-1)).toBe(request)
+    const side = f.request(model, undefined, { ...continuation(), system: 'side', tools: [] })
+    await f.fetch({ ...side, init: { ...side.init, headers: { 'x-claude-code-request-class': 'auxiliary' } } })
+    f.respond = () => ({ value: { ...ok.value, ok: false, status: 503 } })
+    await f.send(model, { ...continuation(), system: 'failed', tools: [] })
+  })
+  await f.finish('subagents')
+  f.respond = () => ok
+  f.preferences.mode = 'full'
+  await f.run({ turnId: 'full', body: continuation() })
+  expect(bodyOf(f.sent.at(-1))).toMatchObject({ system: 'updated', tools })
+  expect(f.writes).toEqual([])
+})
+
 test('a conversation with a different model stops before either provider receives it', async () => {
   const f = fixture()
   await f.step(f.id, 'claude-original', async model => {

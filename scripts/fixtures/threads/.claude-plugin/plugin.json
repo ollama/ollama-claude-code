@@ -1,0 +1,6 @@
+{
+  "name": "thread-fixture",
+  "version": "1.0.0",
+  "description": "Simulate Claude Desktop's short thread continuations in the routing test",
+  "author": { "name": "Ollama" }
+}
