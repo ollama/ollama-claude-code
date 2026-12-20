@@ -1,9 +1,25 @@
 {
   "name": "ollama",
+  "displayName": "Ollama",
   "version": "0.2.3-120326",
-  "description": "Use Ollama for this Claude Code chat or its native subagents",
+  "description": "Use local or cloud Ollama models for your entire Claude Code chat or just its subagents.",
+  "icon": "./assets/ollama.png",
   "types": "./types/index.d.ts",
   "author": {
-    "name": "Ollama"
-  }
+    "name": "Ollama",
+    "url": "https://ollama.com"
+  },
+  "homepage": "https://ollama.com",
+  "repository": "https://github.com/ollama/ollama-claude-code",
+  "license": "MIT",
+  "keywords": [
+    "ollama",
+    "local models",
+    "cloud models",
+    "subagents"
+  ],
+  "documentationUrl": "https://github.com/ollama/ollama-claude-code#readme",
+  "supportUrl": "https://github.com/ollama/ollama-claude-code/issues",
+  "privacyPolicyUrl": "https://ollama.com/privacy",
+  "termsOfServiceUrl": "https://ollama.com/terms"
 }
