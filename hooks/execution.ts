@@ -441,7 +441,7 @@ async function sendBackground(
   turn?: Run, idle?: Awaited<ReturnType<typeof backgroundRoute>>,
 ) {
   if (!body.model || body.model === 'default') return { deny: CHOOSE_NATIVE }
-  if (!body.messages?.length || body.thread && body.thread.type !== 'create') return { deny: BLOCKED }
+  if (!body.messages?.length || body.thread && body.thread.type !== 'create' && body.thread.type !== 'none') return { deny: BLOCKED }
   if (body.tools?.some(tool => tool.allowed_domains?.length || tool.blocked_domains?.length)) return { deny: BLOCKED }
   if (turn && (turn.mode !== 'full' || turn.failure || workerRouteChanged(turn))) return { deny: BLOCKED }
   try {
@@ -616,7 +616,10 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
   // Ollama reply leaves it with a previous_message_id it cannot resolve.
   const restart = !run.model && run.ollamaThread && !compacting && body.thread?.type === 'continue'
   let whole = body
-  if (body.thread && body.thread.type !== 'create' && (run.model || restart)) {
+  // 'none' means server-side threading is off for this request: the full
+  // conversation already arrives in body.messages, the same as a fresh
+  // 'create'. Only 'continue' needs this plugin's own history reconstruction.
+  if (body.thread && body.thread.type !== 'create' && body.thread.type !== 'none' && (run.model || restart)) {
     if (compacting || body.thread.type !== 'continue') return fail($, run, 'history', 'This conversation continuation is not supported.')
     const restored = await continuation($, run, loop, body, next.signal).catch(() => 'The conversation history could not be read.')
     if (next.signal.aborted || run.retired) return { deny: 'Request cancelled.' }

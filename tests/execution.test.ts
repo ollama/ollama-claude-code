@@ -410,6 +410,14 @@ test('Off → Full → Off → Full keeps the current thread’s instructions, t
   expect(f.writes).toEqual([])
 })
 
+test('a request with no server-side threading ("none") is treated as a fresh turn, not denied', async () => {
+  const f = fixture('full', true)
+  await f.run({ body: { thread: { type: 'none' }, system: 'instructions', tools: [], messages: [{ role: 'user', content: 'hello' }] } })
+  expect(f.sent).toHaveLength(1)
+  expect(f.sent[0]?.url).toBe(ollama)
+  expect(bodyOf(f.sent[0]).thread).toBeUndefined()
+})
+
 test('Full inherits only the accepted main thread’s prompt and tool updates', async () => {
   const f = fixture('subagent')
   f.preferences.enabled = false
