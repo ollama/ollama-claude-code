@@ -1,6 +1,6 @@
 {
   "name": "ollama",
-  "version": "0.2.3-120326",
+  "version": "0.2.4-122226",
   "private": true,
   "type": "module",
   "scripts": {

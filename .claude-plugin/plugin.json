@@ -1,7 +1,7 @@
 {
   "name": "ollama",
   "displayName": "Ollama",
-  "version": "0.2.3-120326",
+  "version": "0.2.4-122226",
   "description": "Use local or cloud Ollama models for your entire Claude Code chat or just its subagents.",
   "icon": "./assets/ollama.png",
   "types": "./types/index.d.ts",
