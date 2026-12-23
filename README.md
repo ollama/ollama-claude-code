@@ -2,7 +2,10 @@
 
 Ollama models in Claude Code, in the terminal and Claude Desktop.
 
-![Claude Desktop and a terminal both using Kimi K3.1 Pro through Ollama in Full mode.](docs/screenshots/ollama-claude-code.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/ollama-claude-code-dark.png">
+  <img alt="Claude Desktop and a terminal both using Kimi K3.1 Pro through Ollama in Full mode." src="docs/screenshots/ollama-claude-code.png">
+</picture>
 
 ## Install
 
